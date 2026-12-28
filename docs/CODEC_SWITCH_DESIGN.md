@@ -18,7 +18,15 @@ SHA-256 identities pinned by `tools/native_hevc.py`.
 
 ## Owner-facing behavior
 
-The native package's Video panel offers HEVC, H.264 and JPEG. The browser sends
+The full native oc28 package always requests HEVC and omits the codec picker.
+Before the control listener opens, the launcher restores numeric mode 2 and
+the advertisement flag when the native install is active. This also repairs
+a missing flag following a rollback and reinstall. The player ignores old
+codec settings and fallback URLs. Decoder failure no longer reloads into AVC.
+The common worker can still display an incoming AVC stream. A stock native
+restore removes the active marker, disabling HEVC setup on boot.
+
+The original codec switch and earlier builds use these values. The browser sends
 `is_h264_mode` as an integer, preserving the existing protocol:
 
 | Mode | Receiver advertisement on next phone connection | Video path |
@@ -27,7 +35,11 @@ The native package's Video panel offers HEVC, H.264 and JPEG. The browser sends
 | 1 / H.264 | H.264 capability only | Compressed passthrough |
 | 2 / HEVC | Adds HEVC capability | Compressed passthrough |
 
-A new profile defaults to H.264 (1). Legacy boolean settings migrate to 1/0.
+From oc24 through oc27, a new profile in a full native HEVC package prefers HEVC (2)
+when the decoder probe succeeds. The launcher seeds mode 2 before starting
+the receiver only when the native installation is active, the data directory
+exists and neither codec file exists. Web-only builds still default to H.264 (1).
+Legacy boolean settings migrate to 1/0.
 An explicit saved mode 2 is retained by the native package, but clamped to 1
 by a web-only package. Invalid saved modes fall back to 1. The chosen setting
 requests a capability; the actual `hvc1`/`hev1` or `avc1` stream is shown in stats.
@@ -37,7 +49,7 @@ and restore log `REBOOT REQUIRED`; neither attempts a partial live restart.
 The independent `z-tesla` supervisor and the running `z-link.sh` shell must both
 load their new generation. No reboot is performed by the package.
 
-**Disconnect the phone, choose the codec, Apply & reload, then reconnect the
+**For switchable builds, disconnect the phone, choose the codec, Apply & reload, then reconnect the
 phone.** The page sends INIT when the control socket opens, independently of
 phone connection. Reloading does not renegotiate an existing phone session.
 Selecting JPEG while an HEVC session is still running sends HEVC to the stock

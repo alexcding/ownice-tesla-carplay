@@ -321,9 +321,156 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_stock()
 
+    def test_first_boot_codec(self):
+        with zipfile.ZipFile(self.hevc) as package:
+            script = package.read("usr/z-loader/bin/z-tesla-sh.sh").decode()
+        subprocess.run(["sh", "-n"], input=script, text=True, check=True)
+        seed = script.split("# HEVC startup policy", 1)[1].split(
+            'process_sender="z-tesla"', 1)[0]
+        seed = seed.replace("/misc/zq-native/active", "./active").replace("/data/local/tmp", "./prefs")
+        seed = seed.replace("/usr/z-loader/zjinnova/web/zq-native.txt", "./status")
+        def boot():
+            subprocess.run(["sh", "-c", seed], cwd=self.root, check=True)
+        active = self.root / "active"
+        prefs = self.root / "prefs"
+        prefs.mkdir()
+        mode, flag = prefs / "local_is_h264", prefs / "zq_hevc"
+        boot()  # native restore leaves the TLS launcher but removes active
+        self.assertEqual(list(prefs.iterdir()), [])
+        active.touch()
+        boot()
+        self.assertEqual(mode.read_bytes(), b"2")
+        self.assertTrue(flag.is_file())
+        flag.write_bytes(b"unchanged")
+        boot()
+        self.assertEqual(flag.read_bytes(), b"unchanged")
+        flag.unlink()
+        for saved in (b"2", b"0", b"1", b""):
+            mode.write_bytes(saved)
+            boot()
+            self.assertEqual(mode.read_bytes(), b"2")
+            self.assertTrue(flag.is_file())
+            flag.unlink()
+        active.unlink()
+        boot()
+        self.assertFalse(flag.exists())
+
+    def test_receiver_exit_watchdog(self):
+        # Execute the actual supervisor with a scripted process and simulated
+        # uptime. The final case exercises the real restore in the scratch root.
+        self.install(self.hevc)
+        launcher = self.root / "usr/z-loader/bin/z-link.sh"
+        script = launcher.read_text().split("/usr/bin/mdnsd -debug&\n", 1)[1]
+        # Run the packaged readiness check on a fixture. Skip only initial boot.
+        start = "\nzq_start_projection\n" if "# zq-early-bt-v1" in script else "\nzq_wait_receiver\n"
+        self.assertEqual(script.count(start), 1)
+        loop = script.replace(start, "\n").replace(
+            "ZQ=/misc/zq-native", 'ZQ="$ZQ_MISC/zq-native"').replace(
+            "/proc/net/tcp", "tcp").replace("/proc/uptime", "uptime").replace(
+            "status=/usr/", 'status="$ZQ_ROOT"/usr/')
+        loop = loop.replace('    "$EXE_PATH/bin/z-link"', '    advance\n    "$EXE_PATH/bin/z-link"')
+        receiver = self.root / "bin/z-link"
+        receiver.parent.mkdir(exist_ok=True)
+        receiver.write_text("#!/bin/sh\nexit \"$code\"\n")
+        receiver.chmod(0o755)
+        stub = """EXE_PATH="$ZQ_ROOT"
+echo '0.75 0.00' > uptime
+advance() {
+    read -r time code || exit 0
+    echo "$time.75 0.00" > uptime
+    export code
+}
+sleep() { echo "$time $1" >> waits; }
+"""
+        status = self.root / "usr/z-loader/zjinnova/web/zq-native.txt"
+        active = self.misc / "zq-native/active"
+        waits = self.root / "waits"
+        tcp = self.root / "tcp"
+        tcp.write_text("0: 00000000:2398 00000000:0000 0A\n")
+
+        def run(events):
+            before = status.read_text()
+            waits.write_text("")
+            subprocess.run(["sh", "-c", stub + loop], input="".join(
+                f"{time} {code}\n" for time, code in events), text=True,
+                cwd=self.root, env=self.env, check=True, timeout=10)
+            return status.read_text()[len(before):]
+
+        self.assertIn("delay=1s", run([(20, 0)]))  # Video listener unavailable.
+        self.assertEqual(waits.read_text(), "20 1\n")
+        with tcp.open("a") as f:
+            f.write("1: 00000000:138A 00000000:0000 0A\n")
+        log = run([(12, 0), (16, 0), (21, 0), (40, 1), (50, 0)])
+        self.assertIn("delay=0s", log)
+        self.assertEqual(waits.read_text(), "16 1\n40 1\n")
+        log = run([(i * 12, 0) for i in range(10)])
+        self.assertEqual(log.count("status=0 clean stop"), 1)
+        self.assertTrue(active.exists())
+        log = run([(1, 139), (2, 1), (3, 1), (4, 1), (122, 1)])
+        self.assertIn("status=1 failures=4 at=122", log)
+        self.assertTrue(active.exists())
+        # Five failures spanning 120 seconds, separated by clean disconnects.
+        log = run([(1, 1), (10, 0), (30, 139), (45, 0), (60, 1),
+                   (65, 0), (90, 1), (105, 0), (121, 143)])
+        self.assertIn("5 failed exits in 120 s, last status=143", log)
+        self.assertIn("stock native files restored", log)
+        self.assertFalse(active.exists())
+        self.assert_stock()
+        self.assertEqual(run([(20, 0)]), "")
+        self.assertEqual(waits.read_text(), "20 1\n")
+        self.assertEqual(run([(i, 1) for i in range(8)]), "")
+
+    def test_receiver_wait(self):
+        with zipfile.ZipFile(self.hevc) as z:
+            script = z.read("usr/z-loader/bin/z-link.sh").decode()
+        wait = script.split("/usr/bin/mdnsd -debug&\n", 1)[1].split("ZQ=/misc/", 1)[0]
+        tcp = self.root / "tcp"
+        udp = self.root / "udp"
+        wait = wait.replace("/proc/net/tcp", "tcp").replace("/proc/net/udp", "udp")
+        for ready, mdns, fast, expected in [
+            (250, True, True, 250), (750, True, True, 750),
+            (250, False, True, 1000), (250, True, False, 1000),
+            (1500, True, True, 2000), (4000, True, True, 3000),
+            (4000, False, False, 3000),
+        ]:
+            udp.write_text("0: 00000000:14E9 00000000:0000 07\n" if mdns else "")
+            tcp.write_text("0: 00000000:2398 00000000:0000 0A\n"
+                           "1: 00000000:138A 00000000:0000 01\n")
+            stub = """elapsed=0
+            tick() {
+                elapsed=$((elapsed + $1))
+                if [ "$elapsed" -ge "$ready" ]; then
+                    echo '2: 00000000:138A 00000000:0000 0A' >> tcp
+                fi
+            }
+            sleep() { tick $(($1 * 1000)); }
+            """
+            if fast:
+                stub += "usleep() { tick $(($1 / 1000)); }\n"
+            else:
+                stub += "usleep() { return 1; }\n"
+            result = subprocess.check_output(["sh", "-c", stub + wait + '\necho "$elapsed"'],
+                                             cwd=self.root, env=dict(self.env, ready=str(ready)), text=True)
+            self.assertEqual(int(result), expected)
+
     def test_package_limits_and_compressed_video_setting(self):
         with zipfile.ZipFile(self.hevc) as z:
             names = set(z.namelist())
+            # A full default build must undo any previously installed AP
+            # workaround, even when upgrading directly from an HT40 build.
+            from player_patches import apply
+            import wifi_boot
+            options = z.read("usr/z-loader/zjinnova/web/zq-build.txt").decode().split("options: ")[1].strip().split(",")
+            fast, wide = "wifi-fast-boot" in options, "wifi-boot-ht40" in options
+            for path in ("etc/wlan-softap.sh", "etc/check-hostap.sh"):
+                expected = self.base.read(path)
+                if (fast or wide) and path == "etc/wlan-softap.sh":
+                    expected = apply(expected.decode(), wifi_boot.patches(fast, wide)).encode()
+                if fast and wide and path == "etc/check-hostap.sh":
+                    expected = apply(expected.decode(), wifi_boot.watchdog(expected.decode())).encode()
+                self.assertEqual(z.read(path), expected)
+                self.assertEqual(z.getinfo(path).external_attr >> 16, 0o755)
+            self.assertFalse(any(path.endswith(".ko") for path in names))
             self.assertEqual({p for p in names if p.endswith(".so")}, {
                 "usr/z-loader/lib/libAirPlay.so", "usr/z-loader/lib/libScreenStream.so",
                 "usr/z-loader/lib/libzlink-main.so"})
@@ -331,10 +478,9 @@ class PackageTests(unittest.TestCase):
             settings = z.read("usr/z-loader/zjinnova/web/zq-settings.js")
             self.assertIn(b"const NATIVE_HEVC = true;", settings)
             self.assertNotIn(b"const NATIVE_HEVC = false;", settings)
-            self.assertIn(b'"HEVC (retry)" : "HEVC (HD)"], [1, "H.264 (HD)"], [0, "JPEG (compatible)"]]', settings)
-            self.assertIn(b'changes take effect after you reconnect your phone', settings)
-            self.assertIn(b'Reloading this page alone keeps the current codec', settings)
-            self.assertIn(b'For JPEG, disconnect the phone before saving, then reconnect', settings)
+            self.assertIn(b"if (NATIVE_HEVC) settings.vmode = 2;", settings)
+            self.assertIn(b"This player always requests HEVC", settings)
+            self.assertNotIn(b"zq-h264", settings)
             from build_patch import BUNDLE_PATH
             self.assertIn(b'var Mf=__zq.mode|0;', z.read(BUNDLE_PATH))
             import json
@@ -349,7 +495,9 @@ class PackageTests(unittest.TestCase):
             # Do not regress to restarting only z-link while z-tesla stays old.
             self.assertNotIn(b"killall z-link", z.read("update.sh"))
             self.assertNotIn(b"killall z-link", z.read("misc/zq-native/restore.sh"))
-            self.assertIn(b'touch: "raw"', settings)
+            self.assertIn(b'typeof window.PointerEvent === "function"', settings)
+            self.assertNotIn(b'group("Touch"', settings)
+            self.assertIn(b'__zq.touchSender(ka,au)', z.read("usr/z-loader/zjinnova/web/assets/index.0917c25d.js"))
             self.assertIn(b"Ciphersuites = TLS_CHACHA20_POLY1305_SHA256:",
                           z.read("usr/z-loader/zq-openssl.cnf"))
             self.assertIn(b"OPENSSL_CONF=$LOADER_PATH/zq-openssl.cnf",

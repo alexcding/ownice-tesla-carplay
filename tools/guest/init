@@ -1,0 +1,39 @@
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+exec </dev/console >/dev/console 2>&1
+ip link set lo up
+for m in net/core/failover drivers/net/net_failover drivers/virtio/virtio_mmio drivers/net/virtio_net; do insmod /lib/modules/*/kernel/$m.ko; done
+ip addr add 10.0.2.15/24 dev eth0
+ip link set eth0 up
+ip addr show eth0
+uname -a
+export LD_LIBRARY_PATH=/usr/z-loader/lib
+export OPENSSL_CONF=/usr/z-loader/zq-openssl.cnf
+cd /usr/z-loader
+sha256sum bin/z-tesla
+/lib/ld-linux-armhf.so.3 --list bin/z-tesla
+/usr/bin/gocsdk >/tmp/bt.log 2>&1 &
+bin/z-link >/tmp/link.log 2>&1 &
+bin/z-tesla >/tmp/receiver.log 2>&1 &
+pid=$!
+t=0
+while true; do
+ t=$((t+1))
+ sleep 1
+ if ! kill -0 $pid 2>/dev/null; then wait $pid; echo "EXIT=$?"; break; fi
+
+ if [ $t = 2 ] || [ $t = 10 ]; then
+  netstat -lnt
+  ps | grep -E 'gocsdk|z-link|z-tesla' | grep -v grep
+  for f in /tmp/bt.log /tmp/link.log; do
+   grep -iE 'ttyS|goc_serial|error while loading shared libraries|no such file' "$f" | grep -viE 'key|cert|token|pass' | cut -c1-100 | head -5
+  done
+  for dev in /dev/ttyS1 /dev/goc_serial; do [ -c "$dev" ] || echo "Missing serial device $dev"; done
+  grep -E 'State|Threads' /proc/$pid/status
+  grep -o '/usr/z-loader/lib/[^ ]*' /proc/$pid/maps | sort -u
+ fi
+done
+poweroff -f

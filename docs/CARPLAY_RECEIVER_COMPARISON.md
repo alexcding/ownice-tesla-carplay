@@ -1,0 +1,139 @@
+# CarPlay receiver comparison for the Ownice T3
+
+On BOX_1189B, `2.9.11-oc28+88dcb2ed5936` shortened the wait for video by about five seconds in USB reboot trials. A full phone reconnect can still take many seconds.
+
+| # | Priority | Area | Finding |
+|---|---|---|---|
+| 1 | High | First picture | A predictive frame can leave the player waiting indefinitely |
+| 2 | High | Startup | The first client check happens too late to time the handoff |
+| 3 | Medium | Smoothness | Browser timing cannot separate source cadence from transit delay |
+| 4 | Low | Touch | The player forwards one contact |
+| 5 | Low | Appearance | Map night mode needs a verified input |
+
+This comparison covers selected public source snapshots and the owner's BOX_1189B. Links pin the revisions inspected. No peer code or firmware was installed. The list describes the original findings on +d1b357b007e2. Results below cover the changes tested over USB with the paired iPhone and Mac Chrome.
+
+## 1. Recover a late first picture without a second INIT
+
+[OCBM's receiver](https://github.com/lvalen91/ocbm/blob/1173ebb120cb43f18ea95da441861da005d323aa/box/carplayd/src/main.rs#L1780-L1817) keeps a picture request pending if the viewer arrives before the event channel is ready. [Its HEVC renderer](https://github.com/lvalen91/ocbm/blob/1173ebb120cb43f18ea95da441861da005d323aa/host/gm_ccpa/app/src/main/java/zeno/gmccpa/av/HevcRenderer.kt#L245-L265) requests another keyframe when predictive pictures arrive first. [DiPlay](https://github.com/shihabal3amri/DiPlay/blob/1586afea15f2bf2ee49c5e53e5bcf3747ce707a7/shared/src/main/java/com/shilapi/xcertplay/airplay/CarPlayMediaEngine.kt#L179-L194) tracks the first render separately from sending a keyframe request.
+
+The T3 already has a native keyframe request on video focus. Our two browser retries at 750 and 2250 ms can both precede usable video. A lone predictive frame then disarms the zero-input restart, while the worker only checks its keyframe deadline when more data arrives. The browser cannot tell whether the phone received either request.
+
+**Local fix** — The worker tells the page when it still needs a keyframe. A matching frame notification after both retries permits one extra focus request on the same visible, unpainted connection, at least 500 ms after the previous request. This uses the existing control path and leaves the zero-input restart policy unchanged. A phone ignoring all requests can still leave the page waiting.
+
+**Verification** — In headless Mac Chrome, the synthetic source ignored the first two requests and sent one HEVC delta at about 2.8 s. Before the change the page received it at 2.928 s and had no picture at 11.5 s. With the change, input at 2.952 s led to a draw at 3.100 s with zero restarts. The simulated receiver answers the extra request immediately. This does not measure iPhone response time. Repeat with a paired phone after idle, checking first render, picture requests and session transitions. The first installed fix was +ff740d3a5a45. In +88dcb2ed5936 a silent socket that had painted a previous session also gets one video-only reopen after two picture requests and 4.5 seconds of silence. A worker-side freshness check protects recent input. The 5 s initial and 8 s reconnect recovery limits still apply on their respective sockets. In the final simulator run the late delta led to a draw 94 ms later.
+
+`player/worker.js:567–575,622–625,656–664` · `player/zq-settings.js:166–177,497–534` · `tools/player_patches.py:33–40` · `tools/native/stream_diag_main.c:7–16` · `tools/test_settings_codecs.mjs:362–393` · `tools/test_hevc_browser.cjs:138–195`
+
+## 2. Locate the wait between Wi-Fi readiness and the first picture
+
+[DiPlay](https://github.com/shihabal3amri/DiPlay/blob/1586afea15f2bf2ee49c5e53e5bcf3747ce707a7/shared/src/main/java/com/shilapi/xcertplay/orchestration/FirstTcpWatchdog.kt#L22-L46) times the session invitation, the first external TCP acceptance on the matching listener and session establishment. [LIVI](https://github.com/f-io/LIVI/blob/2dc684519052b91a3c7ab5c5306ce81def8d9538/native/crates/livi-helper-stack/src/reconnect.rs#L67-L99) checks for active links and pairing before retrying a remembered phone. These are useful checks before changing Bluetooth retry intervals.
+
+On this T3, the first observed AP enablement was 3.91 s. A scripted 15 s delay precedes the later station check. The 20.09 s sample proves only that some client had associated by then. The Tesla browser and phone can both be Wi-Fi clients. The earlier 15.4–15.9 s measurements cover a full session restart after a layout change, a different timeline.
+
+**Change** — On this board, `--fast-carplay` reduces the Bluetooth startup wait from two seconds to one when serial, mount and configuration checks pass. Removing the wait entirely failed to produce the serial indicator in one trial, so that variant was discarded. Start z-link when the serial device, z-tesla process and mDNS listener are available. Waiting for the browser sockets could consume the full three seconds. The player checks closed connections at 250 ms and 750 ms, then once per second. It leaves open and connecting sockets alone.
+
+**Hardware observations** — Each column is a single reboot. The first five rows are first observations in seconds of adapter uptime from the optional `--trace-startup` sampler. Each poll waits 250 ms plus process overhead. The last row uses the Mac's elapsed time from the reboot API request and includes shutdown. It counts the first new phone video checkpoint seen over USB, which can lag the actual event. Boot traces survive upgrades, so only use a trace generated in the current test.
+
+| Event | +ef806a2b71a5 baseline | +5933d955d663 | +68507592bbfe | +88dcb2ed5936 |
+|---|---:|---:|---:|---:|
+| z-link running | 6.77 | 3.74 | 4.27 | — |
+| Control listening | 9.88 | 6.28 | 6.62 | — |
+| First associated station | 18.45 | 13.90 | 14.09 | — |
+| First IPv6 link-local TCP connection | 22.25 | 17.50 | 18.05 | — |
+| Three link-local connections | 24.24 | 19.75 | 19.50 | — |
+| New phone video checkpoint after reboot request | 31.86 | 26.27 | 26.36 | 27.04 |
+
+The station and TCP counters do not identify the phone or prove the purpose of a connection. Keep IPv6 enabled. The final package omits the startup sampler and per-frame timing. Its separate Wi-Fi monitor reported AP enablement by 3.97 s, 40 MHz on channel 44 and a cleared guard. The stock radio driver and internet sharing configuration stayed in place. Sharing was not load-tested.
+
+The final player was reloaded during reboot. Chrome saw STARTED at 23.484 s after reload, video at 24.244 s and a draw at 24.254 s. A prior warm reconnect took 17.264 s. An earlier trial on +5933d955d663 lost all three connections after startup and logged a later z-link exit 141. The cause is unresolved. These measurements cannot attribute all remaining delay to either endpoint.
+
+**Rollback** — Install the archived full +ff740d3a5a45 package and reboot to return to the earlier startup and player policy. Its launcher lacks the marker that enables the shorter wait in any remaining gocsdk.sh. The Wi-Fi configuration stays the same. A browser-only update cannot undo the native changes.
+
+`tools/bt_start.sh` · `tools/receiver_ready.sh` · `tools/trace_startup.sh` · `tools/test_carplay_boot.py`
+
+## 3. Find where motion becomes uneven
+
+[OCBM's timing meter](https://github.com/lvalen91/ocbm/blob/1173ebb120cb43f18ea95da441861da005d323aa/host/MacHost/AirPlayTestHost/Sources/Core/VideoTiming.swift#L48-L65) compares changes in stream timestamps with changes in receiver arrival time. The T3 screen callback forwards a ticks value, but the browser assigns a sequence number as the WebCodecs timestamp. The preview already showed 50.6 fps at both input and draw, with nearly identical long gaps. Its rolling sample excludes gaps above 250 ms.
+
+**Change** — The low-latency HEVC worker draws a first frame immediately and spaces closely arriving pictures toward 16 ms. It holds at most one decoded picture and requests a timer of at most 12 ms. A new decoded frame flushes the old one. No compressed reference picture is skipped. The optional Smooth mode retains its own buffering policy.
+
+**Verification** — On 360 synthetic frames alternating 12 ms early and on time, mean absolute spacing error fell from 12 to 0.67 ms with a mean hold of 5.67 ms. Regular 60 Hz input incurred no wait. On +68507592bbfe, a sample of 102 intervals showed a median screen callback delta of 16,666,749 ticks and p95 of 16,704,335 ticks. Browser input gaps were 17.2/34.6 ms and draw gaps 16.6/34.7 ms. The ticks are consistent with a nanosecond time base, but their origin is unverified. They do not isolate network or encoding delay.
+
+On +88dcb2ed5936, synthetic 1080p playback reached 60 in and 60 drawn with queue zero. The two live fullscreen transitions took 400 and 389 ms. Returning to the confirmed side size took 1605 ms. The page retained one session with zero sampled black runs, zero resyncs and about 2 ms decode. The three resize animations averaged 47.6, 44.6 and 48.5 canvas draws/s within each measured burst. On the last expansion, p95 spacing improved from 48.1 ms at input to 38.2 ms at draw. A short 11-interval home-page sample drew 60.3 fps. This USB run did not establish sustained 60 fps. See the direct Wi-Fi measurements below.
+
+**Repeat** — Run `node tools/test_hevc_pacing.mjs` and `node tools/test_view_areas.cjs <zip> --fps60 --dark`. Use the [USB preview](../tools/guest/README.md#compare-connection-timing) for the physical adapter. The first `--frame-timing` probe added a 41-byte suffix. The current paired receiver and worker use a 49-byte suffix with an additional monotonic timestamp, removed before decoding. The normal build omits that suffix.
+
+### Direct Wi-Fi and adapter CPU on BOX_1189B
+
+A paired iPhone streamed HEVC to the adapter on 5 GHz channel 44 at 40 MHz. Chrome on the Mac used the local preview with the adapter's TLS sockets, first over the USB relay and then directly over Wi-Fi. The test alternated home screen pages in a 1920×1080 viewport. The rate is canvas draws per second during motion. Samples exclude pauses above 250 ms, end at the last observed picture and cover at most 360 intervals. The pace of input and phone sessions differed between runs, so a USB throughput limit is plausible but unproven.
+
+| Path and oc28 build | Intervals | Receiver fps | Input fps | Draw fps | Draw p95 |
+|---|---:|---:|---:|---:|---:|
+| USB +9312a0df07fc | 242 | — | 52.0 | 51.9 | 31.2 ms |
+| Wi-Fi +ee4b7af6803d | 357 | 59.8 | 59.8 | 59.8 | 19.7 ms |
+| Wi-Fi +ee4b7af6803d after resize | 360 | 59.6 | 59.6 | 59.7 | 20.6 ms |
+| Wi-Fi +cb3c1df9425c without probes | 360 | — | 59.6 | 59.6 | 19.8 ms |
+
+The diagnostic build sampled the monotonic clock just before the converted picture callback. During continuous motion one rolling window reached 59.9 fps at the receiver and 60.0 at input and draw. During a fullscreen transition the receiver itself measured 50.3 fps across 54 intervals and Chrome drew 50.2. The origin of the slower resize cadence remains uncertain.
+
+The second direct Wi-Fi motion run included 18 samples from uptime 104.45 to 114.75 seconds. Average busy time was 57.6% on core 0 and 45.9% on core 1. The z-link and z-tesla processes used about 23.7% and 20.5% of one core respectively. The wlan0 counters averaged 17.4 Mbit/s in each direction, including non-video traffic. The largest sampled video TCP transmit queue was 50,527 bytes, with repeated returns to zero. Sampling roughly every 0.6 s cannot rule out short stalls. No sustained CPU saturation or queue growth was apparent. The board did not report CPU frequency. No CPU clock, scheduler, driver or encryption changes were needed.
+
+Use `--trace-cpu` with the complete build in the README for a bounded test. The sampler exports aggregate counters to `/zq-cpu.txt` for 360 samples per boot. CPU total and idle fields are cumulative per core. Subtract consecutive readings and count iowait as idle. Process and busiest-thread fields are tick deltas over the last sample, with -1 for an unavailable baseline. Compare with the mean of the two core total deltas for a percentage of one core. Radio bytes are cumulative. TCP transmit queue size is an instantaneous sample for port 5002. Old reports can survive removal of the probe. Run `python3 -I tools/test_cpu_trace.py` before use.
+
+**Installed build** — +cb3c1df9425c was flashed and rebooted over USB and its four player files matched the archive. Both temporary probes are disabled. The final Wi-Fi window had one draw interval above 33.34 ms. A preceding overlapping window measured 59.9 fps with zero such gaps. Neither measurement establishes Tesla display presentation or fps in other apps.
+
+**Remaining startup risk** — When the first phone state is already STARTED, two failed keyframe requests and five seconds of no input trigger one video-only retry. In local Chrome the socket-only fixture drew after 5.305 s with no phone restart. A completely silent fixture restarted after 8.029 s, about 2.5 s later than before. The live post-reboot session started in state 3, took the separate reconnect path and stalled. The 1078-line recovery INIT still requires a restart. Reloading while the session was down restored 1080p, with a picture 8.407 s after that reload. Two z-link exits with status 141 were logged, cause unknown. The socket-only case still needs live confirmation. Reinstall the archived full +88dcb2ed5936 package and reboot to undo this retry.
+
+## 4. Check the full input path before adding pinch gestures
+
+[LIVI](https://github.com/f-io/LIVI/blob/2dc684519052b91a3c7ab5c5306ce81def8d9538/native/crates/livi-cp/src/hid.rs#L10-L14) defines two touch slots and [packs both contacts](https://github.com/f-io/LIVI/blob/2dc684519052b91a3c7ab5c5306ce81def8d9538/native/crates/livi-cp/src/hid.rs#L121-L131) into an input report. [CatPlay](https://github.com/catplay-labs/catplay/blob/e1cf6b04bc2ffba7033274e017ecca68106352ae/carplay/catplay_carplay/src/carplay_rx/sink/session_handle.rs#L113-L132) adds a touch timestamp when its clocks are synchronized. The T3 player accepts only the primary pointer. The existing one-contact messages do not establish support for two simultaneous contacts.
+
+**Result** — The available browser sender carries only one x/y/down tuple. The pointer tests now check that a second finger cannot move or release a primary drag, including during a resize. The receiver's two-contact HID support remains unverified, so pinch is disabled.
+
+**Verification** — If supported, test pinch, cancellation, and lifting one finger during a resize. Recheck the bottom-left launcher and slider in both layouts.
+
+`player/zq-settings.js:195–204,224–271` · `tools/player_patches.py:163–179`
+
+## 5. Verify map night mode before adding controls
+
+[LIVI](https://github.com/f-io/LIVI/blob/2dc684519052b91a3c7ab5c5306ce81def8d9538/native/crates/livi-cp/src/stack/events.rs#L110-L139) sends separate commands for map night mode and interface appearance. Stock 2.9.11 contains `setNightMode` strings in `libAirPlay.so` and `libzlink-main.so`, and `night_mode` in `z-tesla`. These markers alone cannot establish whether the adapter already switches automatically or whether a browser control exists.
+
+**Result** — The project player and receiver hooks expose no verified map appearance control or headlight signal. The Video panel now follows the browser's dark preference and passed a forced-dark Chrome test. Map and CarPlay appearance remain under phone control.
+
+**Verification** — Check map colors and the surrounding CarPlay UI independently across day, night and reconnect. The browser's color preference alone cannot establish the state of the vehicle lights.
+
+`player/zq-settings.js:742–790` · `tools/native/carplay_hevc.c:20–56`
+
+## Existing coverage
+
+[DiPlay's view areas](https://github.com/shihabal3amri/DiPlay/blob/1586afea15f2bf2ee49c5e53e5bcf3747ce707a7/docs/VIEW_AREAS.md#L3-L14) match the general approach already used here. The T3 keeps a 1920×1080 stream, confirms a 1168×1080 side rectangle and maps touch to the selected area. The separate [CarlinKit T2C fix](https://github.com/randolfrias/carlinkit-t2c-tesla-fix/blob/1434826d601bcda5efb24eec903bd9d951efe301/README.md#L5-L20) targets a 1024 px CSS minimum and an immediately invoked resize timer. Neither exact pattern appeared in the inspected T3 stock stylesheet or stock and packaged player bundles. The local Chrome fixture passed seven view transitions, including failure cases, with one 1920×1080/60 INIT and zero restart requests. Physical Tesla viewport behavior still needs confirmation.
+
+`player/view-areas.js:16–93` · `tools/test_view_areas.cjs:29–52,81–104` · `docs/HEVC_VIDEO_DIAGNOSTICS.md:1133–1144`
+
+## Recovery and layouts on oc28+21d3c70a3bc7
+
+BOX_1189B was updated over USB and rebooted. The build ID and four served
+player files matched the package. Wi-Fi reported channel 44 at 40 MHz.
+All three player sockets negotiated TLS 1.3 ChaCha20-Poly1305 and passed
+certificate verification. The receiver executable and Wi-Fi scripts match
+the previous package.
+
+- **Live recovery** — Mac Chrome over Wi-Fi initially received no video.
+  One video-socket retry was followed by a session restart. The first HEVC
+  draw arrived 22.8 seconds after the first preview sample, 13.8 seconds
+  after the first END sample. The watchdog recorded one early z-link exit
+  with status 141. Its relationship to the delay is unknown.
+- **Live layout** — A temporary Chrome profile initialized with the recovered
+  1920×1078 session size confirmed a 1168×1078 side view and returned to
+  1920×1078. The reported canvas and touch bounds agreed after each switch.
+  Reloading that same page kept the 1078-line INIT and showed HEVC by the
+  first one-second video sample. No further recovery was requested.
+- **Local checks** — Run `node tools/test_view_areas.cjs <zip> --recover`
+  for a silent first session and `node tools/test_view_areas.cjs <zip> --fps60 --dark`
+  for the normal 1080-line stream. Both passed seven transitions and the
+  slider and DPI checks. `node tools/test_view_areas.mjs` covers interrupted
+  status polling. The 60 fps test uses synthetic video. Physical Tesla
+  touchscreen behavior and non-CarPlay projection still need device testing.
+
+To revert, reinstall the archived full `2.9.11-oc28+4a7bc9412755` package
+over USB and reboot. This restores both the matching native and browser files.

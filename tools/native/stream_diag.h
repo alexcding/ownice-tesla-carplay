@@ -25,7 +25,7 @@ static void zq_diag_write(const char *path, unsigned a, unsigned b, unsigned c) 
     fclose(f);
 }
 
-static unsigned zq_diag_nal(const unsigned char *data, unsigned len) {
+static inline unsigned zq_diag_nal(const unsigned char *data, unsigned len) {
     if (!data || len < 4 || data[0] || data[1]) return 0xffffffffu;
     if (data[2] == 1) return data[3];
     if (!data[2] && data[3] == 1 && len >= 5) return data[4];

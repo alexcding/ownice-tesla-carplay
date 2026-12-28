@@ -141,7 +141,7 @@ nothing and took down the server that answered it, port 80 once and port 443 onc
   and that 44 is a valid HT40 start (`iw phy`: no flags on 36–48/149–165); `check_40mhz_5g` never refuses 40 MHz on
   5 GHz (it only swaps primary/secondary). Kernel regdomain is world `00` (5170–5250 @ 80, PASSIVE-SCAN), and the
   driver clears channel flags itself in `rtw_regd_apply_flags`. Why the start-up decision picks 20 MHz is unresolved
-  (the function is ~200 KB of inlined code; the driver logs almost nothing at its default level).
+  (the 2.9.11 ELF symbol spans 3,288 bytes in ARM .text, with little logging at the default level).
 - **Workaround, verified 2026-10-22 on the owner's box:** writing `44 1 1` (channel, bw 1 = 40 MHz, offset 1 =
   secondary above; `rtw_get_center_ch`: centre = ch + 2 for offset 1, ch − 2 for offset 2) to
   `/proc/net/rtl8821cs/wlan0/change_bss_chbw` ~65 s after boot switched the running AP to **40 MHz, centre 5230**:
@@ -154,6 +154,106 @@ nothing and took down the server that answered it, port 80 once and port 443 onc
   AP's start must be captured within ~8 s of boot.
 - The hotspot client `wlan1` is a **separate RTL8189ES** (2.4 GHz; `8189es.ko` claims SDIO id 8179, the AP driver
   claims C821/B821/C80C/8733), so its connection on channel 6 and its scans every ~6.5 s do not move the AP radio.
+
+### Stock driver startup test (2.9.11-oc28+7b1e5997a5b1)
+
+The combined test uses the same receiver and browser as +c9b48293a9d9. The
+only functional change is in `etc/wlan-softap.sh`. Neither startup option
+installs a Wi-Fi module. Use a full HEVC build with the paired layouts,
+video diagnostics and retained focus. Both options are off by default.
+
+- `--wifi-boot-ht40` applies to the RTL8821CS branch with saved country CA,
+  and fixed channel 44. The stock module exports
+  `rtw_country_code` and `rtw_channel` (channel defaults to 1). Supply CA
+  and 44 at module load. Try AP mode before bringing wlan0 up, then ask
+  for 44 HT40+ before launching hostapd. Linux 5.4
+  [stores a preset for an AP interface](https://github.com/torvalds/linux/blob/v5.4/net/wireless/nl80211.c#L2607-L2663).
+  The vendor driver may reject or override it. Its `rtw_bw_mode` already
+  allows 40 MHz. A width limit cannot force the starting width.
+  When the module accepts the saved channel, skip the one-second sleep
+  and initial AP disable on ordinary boots (`first_boot=0`). This can
+  expose the AP before the phone connects. Later vendor idle and channel
+  management still apply. The test makes no channel requests after
+  hostapd starts. A 20 MHz result gets no runtime width correction.
+- `--wifi-fast-boot` checks radio and address readiness every 100 ms for
+  the first ten retries of each wait if BusyBox provides usleep, falling
+  back to one second. It reduces shell processes and edits the runtime
+  hostapd config in one pass. On its own it preserves the AP disable.
+  The combined build also syncs a recovery marker before loading the
+  driver, which may offset savings. Measure the options separately.
+
+Read `/zq-wifi-boot.txt` after boot. Times are seconds of kernel uptime.
+The samples run in the background after udhcpd returns and again three
+and fifteen seconds later. Check `state=ENABLED`, channel 44, `secondary_channel=1`
+and `iw` width 40 MHz. A zero preset exit code alone proves nothing.
+The first sample can precede AP readiness or miss a brief transition.
+Verifying the very first beacon requires an independent radio capture.
+An old report may survive rollback.
+
+The preset is guarded by `/usr/z-loader/zq-boot-ht40-pending`. Only
+an enabled 44+ AP with a station associated during the two-minute check
+clears the guard. The check starts after the third sample and stops on an
+enabled AP with the wrong channel or offset. Otherwise the marker persists
+and power-cycling skips the preset on subsequent
+boots. Reinstall the complete +c9b48293a9d9 build and power-cycle to
+restore stock Wi-Fi startup. Native-only restore leaves boot scripts in
+place. The guard directory is inert with stock scripts.
+
+Offline verification via `python3 -I tools/test_wifi_boot.py --firmware build/runtime/stock.zip`
+covers the stock parameter declarations, both
+hostapd paths, failure and recovery, and configuration equivalence across
+six channels. These tests use simulated commands.
+
+**BOX_1189B observations.** +3b7718110a53 required `first_boot=1`, skipped
+the preset and showed HT_SCAN at 3.27 s then DISABLED at 6.31 s. The
+corrected +7b1e5997a5b1 build was installed over USB and rebooted via the
+vendor's `doreboot.cgi` over a USB forward. A fresh report showed
+`first_boot=0`, successful AP mode and channel preset, and zero retries
+on radio and address readiness. HT_SCAN appeared at 3.27 s. Both 6.34 s
+and 18.37 s samples showed ENABLED, channel 44, secondary +1 and 40 MHz
+centered at 5230 MHz. The earlier build also returned from DHCP startup
+at 3.26 s. These samples cannot separate the effects of the preset and
+the skipped AP disable or establish savings against unmodified stock.
+
+Mac Chrome subsequently received 1920×1080 HEVC over the USB preview.
+Session states were 2 → 6 → 2 → 3 → 4, with one recorded z-link exit 141.
+It took 18.19 s from loading that preview to session 4 and 18.72 s to the
+first picture. The samples ended before that connection. Width under load,
+guard clearance, repeat cold starts and FPS changes remain unverified.
+
+#### Earlier startup on 2.9.11-oc28+d1b357b007e2
+
+With both options, `etc/init.d/S41zq-wifi` now runs the AP script in
+parallel with later init scripts on BOX_1189B with CA and fixed channel 44.
+The original rcS call waits for that job. If early prerequisites are
+absent, rcS runs the script at its usual time. The wait for an early job
+is limited to about ten seconds. Radio and IP readiness loops also have
+retry limits. This allows recovery services to start if the radio fails.
+The AP watchdog checks hostapd health and retries a missing daemon with
+backoff. It preserves the configured country, channel, and AirPlay daemon
+choice. It leaves a running but unresponsive daemon alone. The scripts
+for the separate RTL8189ES internet client on wlan1 are unchanged.
+
+One USB flash and API reboot on BOX_1189B gave the following kernel
+uptime readings. The earlier run did not poll for first enablement.
+
+| Milestone | +7b1e5997a5b1 | +d1b357b007e2 |
+|---|---:|---:|
+| AP script started | 1.70 s | 1.40 s |
+| Address ready | 3.10 s | 2.88 s |
+| DHCP startup returned | 3.26 s | 3.05 s |
+| First observed enabled | 6.34 s (sparse sampling) | 3.91 s (150 ms polling) |
+
+The new report records the first sample, polls for ENABLED up to 16
+times, then samples again after one second and 15 seconds later.
+At 4.99 s and 20.02 s the radio reported 40 MHz on channel 44. At 20.09 s
+a station was associated, the guard cleared, and the radio still reported
+40 MHz. This is the time of the check, not the first association time.
+The USB preview returned to session 4 with 1920×1080 HEVC. No matched
+Tesla FPS or internet sharing test was performed. All 13 offline AP tests
+passed. To roll back, install the previous full build and reboot.
+The extra S41 file remains on disk but exits unless the AP script carries
+the matching early-start marker.
 
 ## Status
 

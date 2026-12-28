@@ -1,6 +1,45 @@
 # AGENTS.md
 
-Current device installation: `2.9.11-oc12` (owner-flashed and power-cycled): full
+The current installation is `2.9.11-oc28+21d3c70a3bc7` on BOX_1189B.
+USB verification matched the build ID and four player files after reboot.
+Mac Chrome over Wi-Fi recovered at 1920×1078 and kept that session through
+side view, expansion and reload. The initial silent session still took about
+23 seconds to recover. See [the live test record](docs/CARPLAY_RECEIVER_COMPARISON.md#recovery-and-layouts-on-oc2821d3c70a3bc7).
+The paired view-area build now includes ARM Poly1305 by default.
+
+Previous installation: `2.9.11-oc28+4a7bc9412755` on BOX_1189B.
+The USB install and reboot preserved the two layouts, HEVC, DPI and 40 MHz
+startup. The receiver uses the existing ChaCha20 NEON code and optional
+`--arm-poly1305` for authenticated records. Retain that flag to reproduce
+this build. The previous package is `2.9.11-oc28+cb3c1df9425c` in
+`build/flashed/`. See [the ARM verification record](docs/CRYPTO_RESEARCH.md#arm-poly1305-in-the-oc28-receiver).
+
+Historical installation: `2.9.11-oc28+ce56670620b7` over USB. The native install
+log, exact build ID and four player files were verified before and after USB
+disconnect/reconnect. Chrome decoded HEVC 1280×648. One no-video recovery
+took 15.64 s from session end to the next picture. The installed build
+requested two layouts on one fullscreen transition (1280×800, then 1280×678).
+The local oc28 player extends the settling time to avoid the temporary size.
+This build requests HEVC on every active native boot and every INIT. Retain stock restore. Archived flashed packages in ignored
+`build/flashed/` use the full build ID.
+
+Previous installation: `2.9.11-oc27+20bb1e714d8c`. Chrome decoded HEVC
+1280×650 after reboot. The new watchdog logged a clean stop without rollback.
+
+Historical installation: `2.9.11-oc25+b9fd3a9db71a`, updated over USB from oc20.
+Installer returned success. Build ID and four player files matched the archive before
+and after the owner power-cycled. The oc25 Mac preview over Wi-Fi decoded live
+HEVC (848×782). The first visible picture arrived 2327 ms after a page reload
+during phone connection. Later, the oc25 watchdog counted
+five receiver exits and restored the stock native files. Chrome then decoded
+H.264 despite INIT mode 2. The web version still showed oc25. See docs/NATIVE_ROLLBACK.md.
+Cold boot time and Tesla touchscreen behavior remain unverified.
+
+Historical installation: `2.9.11-oc20+84c55b73ae1f`, updated over USB from oc15.
+The installer returned success and the exact build and four player files were verified.
+Owner power-cycled. Build ID and all three USB-forwarded sockets verified after boot. Mac Wi-Fi reported channel 44, 20 MHz, 72 Mbps after boot. Boot timing remains unverified.
+
+Historical installation: `2.9.11-oc12` (owner-flashed and power-cycled): full
 native HEVC + ChaCha20 NEON receiver with video diagnostics and the side-window →
 full-screen resize fix. HEVC plays in Mac Chrome and in the **Tesla browser**
 (owner photos). Open: an HEVC blackout after the phone ran with no player connected
@@ -15,8 +54,10 @@ A complete HEVC build includes browser files; use `--native-only` only when
 intentionally preserving an already installed player. Never infer deployment
 authorization from a request to build or push source.
 
-Version naming follows the stock base: plain `2.9.11-ocN`, currently `2.9.11-oc15`, with no
-feature suffixes (build options live in the package metadata). Increment `oc` for future changes.
+Version naming follows the stock base: plain `2.9.11-ocN`, currently `2.9.11-oc28`, with no
+feature suffixes (build options live in the package metadata). Increment `oc` only for a release.
+Keep oc28 for development edits, test builds and device installs. Identify
+each revision by its existing content hash. Do not add a revision counter.
 Never reuse the stock `2.9.11` string. Historical `3.0-...` records retain their
 original identifiers; renaming a package does not flash or rename the adapter.
 
@@ -92,7 +133,7 @@ require those operations, explain the dependency and look for an approach within
 - Every patch is an exact string replacement with an expected match count (`tools/player_patches.py`,
   `INDEX_PATCHES` in `tools/build_patch.py`). The firmware build is strict: if the base changes, it must fail,
   not guess.
-- **Version scheme:** `CUSTOM_VERSION` in `build_patch.py`, currently `2.9.11-oc15` (bump `-oc16`, `-oc17`…). Always keep
+- **Version scheme:** `CUSTOM_VERSION` in `build_patch.py`, currently `2.9.11-oc28` (release bumps only). Always keep
   a non-vendor suffix so our `webversion` never equals a stock string — that is what keeps the box's own
   "Check for updates" re-offering stock (it compares current != CDN webver). Full attribution
   (`ownice-tesla-carplay · custom, unofficial · <url>`) shows in the player's Video panel footer.
@@ -105,7 +146,7 @@ require those operations, explain the dependency and look for an approach within
 
 | Path | Purpose |
 |---|---|
-| `tools/build_patch.py` | download official 2.9.11 zip (MD5-checked), apply patches, write `build/update_tesla.zip` (default `2.9.11-oc15`); `--native-hevc` includes NEON |
+| `tools/build_patch.py` | download official 2.9.11 zip (MD5-checked), apply patches, write `build/update_tesla.zip` (default `2.9.11-oc28`); `--native-hevc` includes NEON and restores stock AP scripts by default on full builds |
 | `tools/player_patches.py` | patch list for `player.html` and the player bundle, shared by build and dev server |
 | `tools/wifi_patches.py` | opt-in (`build_patch.py --wifi-ac`) soft-AP boot-script patches: 802.11ac 80 MHz on a fixed channel, with 802.11n fallback |
 | `tools/tls_patches.py` | default (opt out: `build_patch.py --no-tls-chacha`): z-tesla started with `OPENSSL_CONF` → `usr/z-loader/zq-openssl.cnf`, TLS 1.3 ChaCha20 first with server preference |
@@ -114,7 +155,7 @@ require those operations, explain the dependency and look for an approach within
 | `tools/bench_worker.mjs` | Node micro-benchmark of `player/worker.js` per-frame JS (WebCodecs stubbed): `node tools/bench_worker.mjs [--smooth]` |
 | `tools/box_info.sh` | read-only status: version, channel, Wi-Fi, cert expiry |
 | `player/worker.js` | our video worker: H.264/HEVC via WebCodecs (low latency), JPEG fallback; owns the video WebSocket in "Worker" socket mode |
-| `player/zq-settings.js` | in-car settings (`window.__zq`): resolution (incl. Auto HD), fps, codec, playback, video socket, touch (raw/stock); "Video" button in the home toolbar + its panel (stream and touch stats, box AP Wi-Fi channel/mode/country from read-only CGIs); WebSocket stand-in for the worker-owned socket |
+| `player/zq-settings.js` | in-car settings (`window.__zq`): resolution (incl. Auto HD), fps, codec, playback, video socket, automatic pointer input; "Video" button in the home toolbar + its panel (stream and touch stats, box AP Wi-Fi channel/mode/country from read-only CGIs); WebSocket stand-in for the worker-owned socket |
 
 ## Task-specific reference
 
@@ -143,7 +184,7 @@ label or receiver version does not establish compatibility or HEVC support.
 | per-frame Vue label update, frame buffer copied to worker | main-thread overhead | removed / transferred |
 | video socket on the main thread | every frame is a main-thread task competing with touch | worker-owned socket (`__zq.videoSocket`) |
 | every touch move logs 4 `console.log` lines (`ka()` → `Pc()`); no `touch-action` on the player | slower drag handling | quiet `ka()`, `.player-box{touch-action:none}` |
-| drag moves sent from `touchmove`, which Chrome holds until the next animation frame | moves reach CarPlay up to a frame late | "Raw" touch (default): moves from `pointerrawupdate` through the bundle's `ka(Ra())`/`au()` (`__zq.touchSender`), same-point moves skipped; down/up stay stock |
+| drag moves sent from `touchmove`, which Chrome holds until the next animation frame | moves reach CarPlay up to a frame late | Automatic pointer capture through `ka` and `au`, raw moves where available, release on cancellation. Use stock handlers only without Pointer Events. |
 
 ## Performance notes
 

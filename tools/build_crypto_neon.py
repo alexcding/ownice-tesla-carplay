@@ -18,6 +18,12 @@ from elftools.elf.elffile import ELFFile
 BASE_SHA256 = "fabf68f52d56e487a591e1229c3e2fa3c9006a9efc91bb4af57c03f1bd501ed8"
 HEVC_SHA256 = "03475fae7167818e20fd9f44da2ccb7869bd4dc09fc2850a35824efc53652bec"
 SUPPORTED_BASES = {BASE_SHA256: 'stock-2.9.11',
+                   # oc28 two-layout build, reviewed control dispatch at 0x22938.
+                   'f202f8959deb0699b810d7f57c9df964a49cceb03605d657d9e5053a08a13a85': 'hevc-diagnostics-focus-retained-oc28-views',
+                   # Same receiver, only the two boot FPS immediates at 0x1eac2 and 0x1eaf8 change.
+                   'c4ed50de6070e5f1416d2b8b59989e6632b58a4605b1bbed2870c4cf1c07ac01': 'hevc-diagnostics-focus-retained-oc28-views-60fps',
+                   # Same boot policy and instruction sites, adds the 0x5b DPI command to the existing dispatch.
+                   'ce0a876fb34a90cc8452ae2210888b6774bf4249a46064b2b51cb0e58871cbe7': 'hevc-diagnostics-focus-retained-oc28-views-dpi',
                    HEVC_SHA256: 'hevc-diagnostics-focus-retained-493a699',
                    '9bef3de9c21b64d5dc626a58754fc1d8829326c3a72e3d6a2ff89a4f67ea055b': 'hevc-diagnostics-493a699',
                    '3ccb01b3b6b7226ce7956240f6687dcbf0a0a330c99ebaf8c1d6843439e5b252': 'hevc-493a699',
@@ -41,13 +47,19 @@ PAYLOAD_SHA256 = '9b3a88ed027f0bc995bb8a45ab6fcdae8be5c2810bad76963f31895ac10bd6
 UPSTREAM = 'https://raw.githubusercontent.com/openssl/openssl/OpenSSL_1_1_1w/'
 
 
-def resolve_sources(directory=None):
+def resolve_sources(directory=None, *, additional=None):
     """Fetch missing pinned public sources into ignored build output, never firmware."""
     directory = Path(directory) if directory else Path(__file__).resolve().parent.parent/'build/crypto-source'
     directory.mkdir(parents=True, exist_ok=True)
     paths = {'chacha-armv4.pl': 'crypto/chacha/asm/chacha-armv4.pl',
              'arm_arch.h': 'crypto/arm_arch.h', 'LICENSE': 'LICENSE'}
-    for name, expected in SOURCES.items():
+    hashes = SOURCES.copy()
+    for path, expected in (additional or {}).items():
+        name = Path(path).name
+        require(name not in paths, 'duplicate source name')
+        paths[name] = path
+        hashes[name] = expected
+    for name, expected in hashes.items():
         destination = directory/name
         if destination.exists():
             require(digest(destination.read_bytes()) == expected, 'cached source hash mismatch: '+name)

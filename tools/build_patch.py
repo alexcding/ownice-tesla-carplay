@@ -53,9 +53,10 @@ BASE_WEBVERSION = "2.9.11"
 # Custom build identity. Keep the "-oc<N>" suffix so our version never equals a
 # vendor version string: the box's "Check for updates" re-offers stock whenever
 # current != the CDN's webver, so an always-distinct tag keeps stock rollback
-# working from the box's own UI as well as from tools/flash.sh. Bump oc1->oc2...
+# working from the box's own UI as well as from tools/flash.sh. Increment oc only for a release.
+# Development builds share this version and use build_identity() to distinguish content.
 # Project attribution shown in the player lives in player/zq-settings.js.
-CUSTOM_VERSION = "2.9.11-oc15"
+CUSTOM_VERSION = "2.9.11-oc28"
 
 WEB = "usr/z-loader/zjinnova/web"
 INDEX_PATH = f"{WEB}/index.html"
@@ -76,31 +77,119 @@ UPDATE_SH_PATH = "update.sh"
 NATIVE_DIR = ROOT / "tools" / "native"
 NATIVE_META = "misc/zq-native"  # copied to /misc/zq-native by the installer
 ZLINK_SH_PATH = "usr/z-loader/bin/z-link.sh"
+# Restore mode 2 and its advertisement flag before the first control
+# listener opens. Restore leaves this TLS launcher but removes active.
+HEVC_DEFAULT_PATCHES = [
+    ("select HEVC on every active native boot before the phone connects",
+     'process_sender="z-tesla"',
+     '''# HEVC startup policy
+if [ -f /misc/zq-native/active ]; then
+    (
+        cd /data/local/tmp || exit 1
+        # A previous native rollback removes the flag but can leave mode 2.
+        # Keep existing good files untouched. Replace the mode atomically.
+        if [ "$(cat local_is_h264 2>/dev/null)" != 2 ]; then
+            temp=".zq-mode.$$"
+            (set -C; printf 2 > "$temp") && mv -f "$temp" local_is_h264 || exit 1
+        fi
+        [ -f zq_hevc ] || (set -C; : > zq_hevc)
+    ) || echo "$(date '+%Y-%m-%d %H:%M:%S') startup: HEVC setup failed" >> /usr/z-loader/zjinnova/web/zq-native.txt
+fi
+process_sender="z-tesla"''', 1),
+]
+# Before the first second, require mDNS (5353) and both z-tesla listeners
+# (9112 and 5002). Fall back to oc20 timings without usleep or mDNS evidence.
+ZLINK_BOOT_PATCHES = [
+    ("start the receiver when discovery and player sockets are listening",
+     "/usr/bin/mdnsd -debug&\nsleep 3\n",
+     """/usr/bin/mdnsd -debug&
+zq_listening() {
+    awk '$4 == "0A" && $2 ~ /:2398$/ {ctrl=1}
+         $4 == "0A" && $2 ~ /:138A$/ {video=1}
+         END {exit !(ctrl && video)}' /proc/net/tcp 2>/dev/null
+}
+zq_wait_receiver() {
+    if command -v usleep >/dev/null 2>&1; then
+        for zq_tick in 1 2 3 4; do
+            usleep 250000 || { sleep 1; break; }
+            if awk '$2 ~ /:14E9$/ && $4 == "07" {found=1}
+                    END {exit !found}' /proc/net/udp 2>/dev/null && zq_listening; then
+                return
+            fi
+        done
+    else
+        sleep 1
+    fi
+    zq_listening && return
+    sleep 1
+    zq_listening || sleep 1
+}
+zq_wait_receiver
+zq_fast_restart=1
+""", 1),
+]
+# Stock libzlink-main.so zlink_stop deliberately exits with status 0.
+# A successful session stop must not spend the crash recovery budget.
 ZLINK_WATCHDOG_PATCHES = [
     (
-        "restore the stock native files if the receiver exits 5 times within 120 s",
+        "restore stock after five failed receiver exits within 120 seconds",
         "while true;do\n"
         "    $EXE_PATH/bin/z-link \n"
         "    sleep 1 \n"
         "done",
-        "ZQ=/misc/zq-native\n"
-        "fails=0\n"
-        "first=0\n"
-        "while true;do\n"
-        "    $EXE_PATH/bin/z-link \n"
-        "    if [ -f $ZQ/active ]; then\n"
-        "        now=$(date +%s)\n"
-        "        if [ $((now - first)) -gt 120 ]; then first=$now; fails=0; fi\n"
-        "        fails=$((fails + 1))\n"
-        "        if [ $fails -ge 5 ]; then\n"
-        "            echo \"$(date '+%Y-%m-%d %H:%M:%S') watchdog: z-link exited $fails times in 120 s\" \\\n"
-        "                >> /usr/z-loader/zjinnova/web/zq-native.txt\n"
-        "            sh $ZQ/restore.sh\n"
-        "            fails=0\n"
-        "        fi\n"
-        "    fi\n"
-        "    sleep 1 \n"
-        "done",
+        '''ZQ=/misc/zq-native
+status=/usr/z-loader/zjinnova/web/zq-native.txt
+recent=
+clean_logged=0
+fail_logged=0
+while true;do
+    started=
+    if [ "${zq_fast_restart:-0}" = 1 ] && read -r up rest < /proc/uptime; then
+        started=${up%%.*}
+    fi
+    "$EXE_PATH/bin/z-link"
+    rc=$?
+    if [ ! -f "$ZQ/active" ]; then
+        recent=
+    elif [ "$rc" -eq 0 ]; then
+        # zlink_stop already waits twice during teardown. Skip the extra
+        # second only for a stable receiver with the player still listening.
+        delay=1
+        if [ -n "$started" ] && read -r up rest < /proc/uptime &&
+           [ $((${up%%.*} - started)) -ge 5 ] && zq_listening; then
+            delay=0
+        fi
+        # Log the first clean stop per boot, without erasing any real failures.
+        if [ "$clean_logged" -eq 0 ]; then
+            echo "$(date '+%Y-%m-%d %H:%M:%S') watchdog: z-link status=0 clean stop delay=${delay}s" >> "$status"
+            clean_logged=1
+        fi
+        if [ "$delay" -eq 0 ]; then continue; fi
+    else
+        # The wall clock may change as the phone connects. Keep only failures
+        # from the last 120 seconds, at most four before the current one.
+        if read -r uptime rest < /proc/uptime; then now=${uptime%%.*}; else now=$(date +%s); fi
+        fails=1
+        keep=$now
+        for t in $recent; do
+            if [ "$now" -ge "$t" ] && [ $((now - t)) -le 120 ]; then
+                keep="$keep $t"
+                fails=$((fails + 1))
+            fi
+        done
+        recent=$keep
+        if [ "$fail_logged" -lt 5 ]; then
+            echo "$(date '+%Y-%m-%d %H:%M:%S') watchdog: z-link status=$rc failures=$fails at=$now" >> "$status"
+            fail_logged=$((fail_logged + 1))
+        fi
+        if [ "$fails" -ge 5 ]; then
+            echo "$(date '+%Y-%m-%d %H:%M:%S') watchdog: 5 failed exits in 120 s, last status=$rc" >> "$status"
+            sh "$ZQ/restore.sh"
+            recent=
+        fi
+    fi
+    sleep 1
+done''',
         1,
     ),
 ]
@@ -179,6 +268,10 @@ def main():
                     help="also write read-only Wi-Fi diagnostics to /zq-wifi.txt after boot")
     ap.add_argument("--wifi-ht40", action="store_true",
                     help="run the soft AP at 40 MHz (re-requested from the driver after start-up, with fallback)")
+    ap.add_argument("--wifi-fast-boot", action="store_true",
+                    help="poll Wi-Fi readiness at 100 ms during startup and report boot timings")
+    ap.add_argument("--wifi-boot-ht40", action="store_true",
+                    help="request 40 MHz before hostapd with the stock RTL8821CS on fixed CA channel 44")
     ap.add_argument("--wifi-bw40-test", action="store_true",
                     help="one-time experiment: ask the AP driver for 40 MHz at runtime (implies --wifi-diag)")
     ap.add_argument("--tls-chacha", action=argparse.BooleanOptionalAction, default=True,
@@ -190,10 +283,22 @@ def main():
                         help="also install the native rollback machinery with unchanged receiver files")
     native.add_argument("--native-hevc", action="store_true",
                         help="native CarPlay HEVC passthrough plus mandatory tested ChaCha20 NEON optimization")
+    ap.add_argument("--arm-poly1305", action=argparse.BooleanOptionalAction, default=None,
+                    help="use the pinned OpenSSL ARM Poly1305 module (default for view-area builds only)")
     ap.add_argument("--crypto-source", type=Path,
                     help="pinned OpenSSL sources for HEVC builds (default: verified download/cache in build/crypto-source)")
     ap.add_argument("--native-video-diag", action="store_true",
                     help="with --native-hevc, expose temporary native video checkpoints and in-band converter reports")
+    ap.add_argument("--native-view-areas", action="store_true",
+                    help="experimental CarPlay 1920x1080 and 1168x1080 in-session layouts with a 60 fps boot target")
+    ap.add_argument("--trace-startup", action="store_true",
+                    help="sample boot stages for 30 seconds, without phone or network identifiers")
+    ap.add_argument("--trace-cpu", action="store_true",
+                    help="temporary BOX_1189B CPU and Wi-Fi counters, 360 samples per boot")
+    ap.add_argument("--frame-timing", action="store_true",
+                    help="append the ScreenStream callback timestamp to each HEVC picture for diagnostics")
+    ap.add_argument("--fast-carplay", action="store_true",
+                    help="BOX_1189B trial: overlap Bluetooth and receiver startup with browser services")
     ap.add_argument("--keep-compressed-video-focus", "--hevc-keep-video-focus",
                     dest="hevc_keep_video_focus", action="store_true",
                     help="experimental: retain compressed video focus across browser disconnect")
@@ -202,6 +307,21 @@ def main():
     native.add_argument("--restore-native", action="store_true",
                         help="build a package that only restores the stock native files")
     args = ap.parse_args()
+    if args.arm_poly1305 is None:
+        args.arm_poly1305 = args.native_view_areas
+    if args.arm_poly1305 and not args.native_view_areas:
+        ap.error("--arm-poly1305 requires --native-view-areas")
+    if args.frame_timing and not args.native_video_diag:
+        ap.error("--frame-timing requires --native-video-diag")
+    if (args.trace_startup or args.fast_carplay or args.trace_cpu) and (not args.native_hevc or args.native_only):
+        ap.error("CarPlay startup experiments require a complete HEVC build")
+    boot_test = args.wifi_fast_boot or args.wifi_boot_ht40
+    if boot_test and (not args.native_hevc or args.native_only or args.wifi_bw40_test
+                      or args.wifi_ht40 or args.wifi_ac or args.wifi_diag):
+        ap.error("Wi-Fi startup experiments require a full --native-hevc build without other Wi-Fi patches")
+    if args.native_view_areas and not (args.native_hevc and args.native_video_diag
+                                       and args.hevc_keep_video_focus and not args.native_only):
+        ap.error("--native-view-areas requires full --native-hevc --native-video-diag --keep-compressed-video-focus")
     if args.native_video_diag and not args.native_hevc:
         ap.error("--native-video-diag requires --native-hevc")
     if args.hevc_keep_video_focus and not args.native_hevc:
@@ -234,7 +354,8 @@ def main():
         INDEX_PATH: patch_index(base.read(INDEX_PATH).decode()),
         PLAYER_PATH: player_patches.apply(base.read(PLAYER_PATH).decode(), player_patches.PLAYER_HTML_PATCHES),
         BUNDLE_PATH: player_patches.apply(base.read(BUNDLE_PATH).decode(), player_patches.BUNDLE_PATCHES
-                                          + (player_patches.HEVC_BUNDLE_PATCHES if args.native_hevc else [])),
+                                          + (player_patches.HEVC_BUNDLE_PATCHES if args.native_hevc else [])
+                                          + (player_patches.view_area_patches() if args.native_view_areas else [])),
         WEBVERSION_PATH: args.version + "\n",
     }
     for dest, src in LOCAL_FILES.items():
@@ -244,7 +365,15 @@ def main():
                 ("enable codec selection in native HEVC builds",
                  "const NATIVE_HEVC = false;", "const NATIVE_HEVC = true;", 1),
             ])
+            if args.native_view_areas:
+                files[dest] = player_patches.apply(files[dest], player_patches.VIEW_SETTINGS_PATCHES)
     scripts = {}  # boot scripts, installed executable
+    # Omitting the AP scripts leaves earlier width workarounds installed.
+    # A complete HEVC build restores stock unless Wi-Fi was explicitly selected.
+    if args.native_hevc and not (args.native_only or args.wifi_ac or args.wifi_ht40
+                                 or args.wifi_bw40_test or args.wifi_diag):
+        for path in (wifi_patches.SOFTAP_PATH, wifi_patches.CHECK_HOSTAP_PATH):
+            scripts[path] = base.read(path)
     for path, patches in wifi_patches.patches(ac=args.wifi_ac, diag=args.wifi_diag,
                                               bw40=args.wifi_bw40_test, ht40=args.wifi_ht40).items():
         scripts[path] = player_patches.apply(base.read(path).decode(), patches)
@@ -252,20 +381,58 @@ def main():
     for path, patches in tls_patches.SCRIPT_PATCHES.items():
         stock = base.read(path).decode()
         scripts[path] = player_patches.apply(stock, patches) if args.tls_chacha else stock
+    if args.native_hevc and not args.native_only:
+        launcher = tls_patches.Z_TESLA_SH_PATH
+        scripts[launcher] = player_patches.apply(scripts[launcher], HEVC_DEFAULT_PATCHES)
     if args.tls_chacha:
         files[tls_patches.CONF_PATH] = tls_patches.CONF
     entries = {dest: (content, 0o644) for dest, content in files.items()}
     entries.update({dest: (content, 0o755) for dest, content in scripts.items()})
+    if boot_test:
+        import wifi_boot
+        path = wifi_patches.SOFTAP_PATH
+        changes = wifi_boot.patches(args.wifi_fast_boot, args.wifi_boot_ht40)
+        entries[path] = (player_patches.apply(base.read(path).decode(), changes), 0o755)
+        if args.wifi_fast_boot and args.wifi_boot_ht40:
+            if wifi_boot.EARLY_PATH in base.namelist():
+                raise ValueError("Wi-Fi launcher path is already in use")
+            entries[wifi_boot.EARLY_PATH] = (wifi_boot.early_launcher(), 0o755)
+            path = wifi_patches.CHECK_HOSTAP_PATH
+            original = base.read(path).decode()
+            entries[path] = (player_patches.apply(original, wifi_boot.watchdog(original)), 0o755)
 
     if args.native_test or args.native_hevc:
         # Native files: patched z-link.sh (watchdog) plus receiver files as shipped.
-        natives = {ZLINK_SH_PATH: (player_patches.apply(base.read(ZLINK_SH_PATH).decode(),
-                                                        ZLINK_WATCHDOG_PATCHES), 0o755)}
+        launcher_patches = ZLINK_WATCHDOG_PATCHES + (ZLINK_BOOT_PATCHES if args.native_hevc else [])
+        if args.fast_carplay:
+            # The old z-link.sh lacks this marker, so installing an earlier
+            # package also disables the early path in a leftover gocsdk.sh.
+            bt = "etc/gocsdk.sh"
+            gate = (ROOT / "tools/bt_start.sh").read_text()
+            entries[bt] = (player_patches.apply(base.read(bt).decode(), [
+                ("wait for the serial controller", "sleep 2\n", gate, 1),
+            ]), 0o755)
+            anchor = "\nzq_wait_receiver\nzq_fast_restart=1"
+            launcher_patches.append(("overlap receiver and browser startup", anchor,
+                "\n" + (ROOT / "tools/receiver_ready.sh").read_text() + "zq_fast_restart=1", 1))
+        elif args.trace_startup:
+            entries["etc/gocsdk.sh"] = (base.read("etc/gocsdk.sh"), 0o755)
+        if args.trace_startup:
+            trace = (ROOT / "tools/trace_startup.sh").read_text()
+            anchor = "/usr/bin/mdnsd -debug&\n"
+            launcher_patches.append(("observe connection stages", anchor, anchor + trace, 1))
+        if args.trace_cpu:
+            trace = (ROOT / "tools/trace_cpu.sh").read_text()
+            anchor = "/usr/bin/mdnsd -debug&\n"
+            launcher_patches.append(("measure CPU during motion", anchor, anchor + trace, 1))
+        natives = {ZLINK_SH_PATH: (player_patches.apply(base.read(ZLINK_SH_PATH).decode(), launcher_patches), 0o755)}
         if args.native_hevc:
             import json
             import native_hevc
             import build_crypto_neon
-            crypto_sources = build_crypto_neon.resolve_sources(args.crypto_source)
+            import build_poly1305
+            crypto_sources = build_crypto_neon.resolve_sources(
+                args.crypto_source, additional=build_poly1305.EXTRA_SOURCES if args.arm_poly1305 else None)
             crypto_payload = build_crypto_neon.compile_payload(crypto_sources, native_hevc.tool("clang", "ZQ_CLANG"))
             reports = []
             build_dir = ROOT / "build"
@@ -276,9 +443,18 @@ def main():
                     content, report = native_hevc.patch_native(
                         name, base.read(path), Path(directory) / (name + ".build"),
                         diagnostics=args.native_video_diag,
-                        keep_video_focus=args.hevc_keep_video_focus)
+                        keep_video_focus=args.hevc_keep_video_focus, view_areas=args.native_view_areas,
+                        frame_timing=args.frame_timing)
                     if name == 'z-tesla':
                         content, crypto_report = build_crypto_neon.patch_binary(content, *crypto_payload)
+                        if args.arm_poly1305:
+                            module = build_poly1305.compile_module(
+                                crypto_sources, native_hevc.tool("clang", "ZQ_CLANG"), native_hevc.tool("ld.lld", "ZQ_LLD"))
+                            content, poly_report = build_poly1305.patch_binary(content, *module)
+                            # Preserve exact intermediate hashes in the two-stage manifest.
+                            crypto_report = dict(prototype="chacha20-poly1305-arm-v1",
+                                                 deployment_validated=False, chacha20=crypto_report,
+                                                 poly1305=poly_report, patched_sha256=poly_report["patched_sha256"])
                         report['hevc_only_sha256'] = report['patched_sha256']
                         report['patched_sha256'] = hashlib.sha256(content).hexdigest()
                         report['crypto_neon'] = crypto_report

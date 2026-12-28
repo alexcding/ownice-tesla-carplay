@@ -154,7 +154,11 @@ int zq_codec_frame(const struct zq_codec *c, const uint8_t *p, size_t n,
         at += size;
     }
     if (key && c->header_len > LIMIT - total) return BAD;
-    uint8_t *result = malloc(total + (key ? c->header_len : 0));
+    size_t capacity = total + (key ? c->header_len : 0);
+#ifdef ZQ_FRAME_TIMING
+    if (c->hevc) capacity += ZQ_TIME_BYTES;
+#endif
+    uint8_t *result = malloc(capacity);
     if (!result) return NOMEM;
     total = 0;
     if (key) { memcpy(result, c->header, c->header_len); total = c->header_len; }

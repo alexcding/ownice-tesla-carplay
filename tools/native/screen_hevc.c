@@ -125,6 +125,24 @@ int zq_screen_frame(void *stream, const uint8_t *data, size_t len,
         struct zq_codec c = {s->header, s->header_len, flags & 255, (flags >> 8) & 1};
         err = zq_codec_frame(&c, data, len, &out, &n);
         if (!err) {
+#ifdef ZQ_FRAME_TIMING
+            // HEVC suffix SEI, type 40. Hex digits cannot emulate start
+            // codes. No second allocation, copy of the picture or callback.
+            if (c.hevc && n <= 16u * 1024u * 1024u - ZQ_TIME_BYTES) {
+                extern int zq_get_monotonic(unsigned *);
+                unsigned ts[2], us = 0;
+                if (!zq_get_monotonic(ts)) us = ts[0]*1000000u + ts[1]/1000u;
+                const char prefix[] = "\0\0\0\1\x50\1\5\x28" "ownice-zq-time02";
+                _Static_assert(sizeof(prefix) - 1 + 24 + 1 == ZQ_TIME_BYTES, "timing SEI");
+                for (unsigned i=0; i<sizeof(prefix)-1; ++i) out[n++] = prefix[i];
+                unsigned pos = 0;
+                zq_num((char *)out+n, &pos, "", (unsigned)(ticks >> 32));
+                zq_num((char *)out+n, &pos, "", (unsigned)ticks);
+                zq_num((char *)out+n, &pos, "", us);
+                n += pos;
+                out[n++] = 0x80;
+            }
+#endif
             ScreenStreamSend_CB(out, n, s->width, s->height, ticks);
 #ifdef ZQ_DIAG
             /* Take the pending events and clear the streak in one atomic step. */

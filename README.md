@@ -30,8 +30,8 @@ adapter's own web page, no terminal needed.
    project (hands-on comparison, not a timed end-to-end benchmark).
 3. **HEVC in the Tesla browser:** typically a better picture than H.264 at the same Wi-Fi
    bitrate, decoded in hardware (verified in the car).
-4. **Lower input and frame latency:** a worker-owned video socket and raw touch events
-   keep frames and drags off the page's busy main thread.
+4. **Responsive input** uses pointer events on the main thread while a worker handles
+   video reception and decoding.
 5. **It just reconnects:** automatic recovery from black screens, one connection when
    the player opens, and correct full-screen and touch mapping at any resolution.
 
@@ -42,7 +42,7 @@ adapter's own web page, no terminal needed.
 | **Video path** | Adapter decodes the phone's H.264 and **re-encodes every frame to JPEG** on its small ARM CPU | **Passthrough**: the phone's own H.264 or **HEVC** goes straight to the browser's hardware decoder (WebCodecs) |
 | **Resolution** | Requests 80% of the window, capped at **720p**, then upscales | **Full window size** (Auto, up to 1200 tall), Auto HD up to 1800 tall, or fixed 540p–1440p |
 | **Frame rate** | 30 fps requested | **60 fps**: about 60 fps with about 1 ms decode at HiDPI 1080p in an AMD Tesla Model Y (owner report); 50–61 fps measured while moving in Mac Chrome |
-| **Codec** | JPEG only in practice | **H.264 or HEVC**, switchable in the car; HEVC verified in the Tesla browser |
+| **Codec** | JPEG only in practice | **HEVC** on the full oc28 build. The published oc15 offers codec selection. |
 | **Frame handling** | Every frame passes through the page's main thread | Video socket and decoding live in a **Web Worker**; frames never touch the main thread |
 | **Touch** | Drag moves wait for the next animation frame; hover drags CarPlay with a mouse | **Raw input events** sent as they arrive; repeated points skipped; mouse hover ignored |
 | **Stream encryption (TLS)** | AES-256-GCM (Chrome's choice) in plain C on a CPU without AES instructions | Video/control/audio streams use **ChaCha20-Poly1305**, in HEVC builds with **ARM NEON**: about **49% less CPU** for the cipher (measured on the adapter) |
@@ -81,9 +81,11 @@ adapter's own web page, no terminal needed.
 - **Worker-owned video socket:** frames go from the network straight to the decoder in a
   Web Worker. The stock path was about one main-thread task per frame; ours is about four
   small notes per second.
-- **Raw touch:** drag moves are sent from `pointerrawupdate` as soon as they arrive,
-  instead of waiting for Chrome's frame-aligned `touchmove`. Points that map to the same
-  CarPlay position are skipped.
+- **Automatic touch handling (oc25)** sends presses immediately and tracks one
+  pointer through release. It uses `pointerrawupdate` when available and
+  `pointermove` otherwise. Repeated points are skipped. A cancelled drag releases
+  at the last known point. Older browsers without Pointer Events keep the vendor
+  handlers. The old Raw/Stock setting is ignored.
 - **Quieter hot paths:** no per-move console logging and no per-frame UI update; frame
   buffers are transferred to the worker, not copied.
 - **Touch→frame** measured at about 157 ms median (Mac Chrome) with decode at about 2 ms.
@@ -91,19 +93,50 @@ adapter's own web page, no terminal needed.
 
 ### Reliability and recovery
 
-- **Black-screen recovery:** if a running HEVC session's video connection gets nothing for
-  8 s, the player restarts the CarPlay session automatically (at most twice per page
-  load). The owner reported "no more black screen" in the Tesla.
-- **One connection when opening the player:** the adapter restarts the phone session
-  (~13 s) whenever the player asks for a different size. The player now reuses the running
-  session's size when it opens; only a real resize asks for a new one.
+- **HEVC on startup (full native oc28 build)** restores mode 2 and the HEVC
+  flag on every active boot. The player always requests HEVC, ignoring old
+  codec choices. Use a browser with HEVC decoding. The iPhone selects the
+  actual codec. The debug overlay shows both the requested and received streams.
+  Web-only builds keep H.264 and JPEG.
+- **HEVC first picture (from oc23)** With a visible worker-mode player and
+  an active wireless CarPlay session, retry the existing receiver keyframe hook
+  through video focus acquisition at about 750 and 2250 ms if no picture has
+  been drawn. A retry keeps the same socket and resolution. Session end rearms
+  recovery even if the video socket stays open. The existing no-input fallback
+  still applies if the receiver remains silent. See the [live test record](docs/HEVC_VIDEO_DIAGNOSTICS.md).
+
+- **Black-screen recovery:** the oc19 source keeps the home screen visible until the
+  first HEVC picture. With a worker socket, a running session that receives no video
+  gets 5 s on the first connection and 8 s after reconnecting. In oc28, opening
+  on an already running phone with no video after both picture requests gets
+  one video-only retry with 2.5 s of extra grace. Recovery can restart
+  the session twice per load, at least 20 s apart. The released oc15 waits 8 s.
+  See [local tests and limits](tools/guest/README.md).
+- **CarPlay window changes (from oc27)** The HEVC player fits the old
+  picture and touch coordinates immediately. Once the window settles for
+  1.25–1.5 s, a difference over 4% in aspect ratio requests a new layout.
+  Auto and Auto HD use exact 16:9 near that ratio, including 1920×1080
+  for a 1920×1100 window. Small toolbar changes and same-aspect resizes keep
+  the existing stream. Changing layout restarts CarPlay on this receiver.
+  A live Mac Chrome test with the oc26 player took 16.36 s to switch from
+  848×782 to 1920×1080 on H.264. HEVC and Tesla validation are pending.
+- **Receiver recovery (oc27)** The supervisor now counts nonzero exits.
+  Five failures in 120 seconds restore stock. Clean stops no longer count.
+  `tools/flash.sh status` warns about a logged restore, which leaves the web
+  version intact. See [native recovery](docs/NATIVE_ROLLBACK.md).
+- **Receiver startup (oc22, hardware validation pending)** During the first
+  second the HEVC launcher checks every 250 ms for TCP listeners on 9112 and 5002
+  plus a bound UDP socket on 5353. Without usleep or UDP evidence it keeps the
+  oc20 TCP checks at one and two seconds and the three-second fallback. Sockets
+  do not guarantee Bluetooth or discovery readiness. Verify paired cold boots
+  before release. Reinstalling oc20 restores its timing after a power cycle.
+- **Player startup (oc22)** Load artwork on demand and skip the 500 ms resize
+  debounce for a deliberate no-video recovery. The five-second initial grace
+  period remains. A phone session restart can still add many seconds.
 - **Keyframe on reconnect:** the receiver requests a fresh keyframe when a player
   connects, so a reload shows the picture again without a phone reconnect.
 - **Lost-frame protection:** H.264 `frame_num` gaps trigger a clean resync instead of a
   smeared picture. Backlog recovery reopens the stream if decoding falls behind.
-- **Codec switch without reconnecting:** changing H.264 ↔ HEVC restarts the phone session
-  so the new codec takes effect. A browser without an HEVC decoder falls back to H.264
-  for that session automatically, without changing your saved choice.
 - **Bounded fallbacks:** decoder refusals step through distinct configurations; H.264
   backs off and retries instead of staying black.
 
@@ -126,10 +159,10 @@ adapter's own web page, no terminal needed.
   and verified, patched into the receiver. On the adapter it used about **49% less CPU
   time** for the cipher (1.95×) and ran 1.90× faster in wall time. That measures the
   cipher alone, not end-to-end streaming.
-- **40 MHz Wi-Fi** (opt-in `--wifi-ht40`): the access point's driver starts at 20 MHz;
-  the boot script widens it to 40 MHz on a fixed channel. Measured 72 → **150 Mbit/s**,
-  with a fallback after two failed boots. 802.11ac 80 MHz is available as an untested
-  experiment (`--wifi-ac`).
+- **Stock Wi-Fi** is the default for full HEVC builds from oc18. They restore
+  both vendor AP scripts so an earlier 40 MHz workaround no longer runs after
+  a power cycle. The RTL8821CS on BOX_1189B ran at 20 MHz with stock settings.
+  The driver selects the width.
 
 ### In-car settings and diagnostics
 
@@ -139,18 +172,17 @@ A **Video** button (camera icon) next to the player's settings button opens a pa
 |---|---|
 | Resolution | Auto (screen), Auto HD, 540p, 720p, 900p, 1080p, 1440p |
 | Frame rate | 30, 60 |
-| Video | HEVC (HD), H.264 (HD), JPEG (compatible) |
+| Video | HEVC on native oc28. Web-only builds offer H.264 and JPEG. |
 | Playback | Low latency, Smooth |
 | Video socket | Worker (fast), Page (stock) |
-| Touch | Raw (fast), Stock |
 | Debug overlay | Off, On |
 
 The panel also shows live stream stats: codec, size, fps shown/received, decode time,
 queue, bitrate and bits per pixel, resyncs and frame gaps. It shows touch input delay,
 touch→frame latency, the adapter's Wi-Fi channel, and a **Decoder** line: which hardware
 and software decoders the browser supports, and which configuration is running. The
-**debug overlay** adds session state, video-socket counters, automatic restarts and the
-native receiver's converter reports.
+**debug overlay** adds a session timeline, last reconnect duration, logged receiver
+exits, stock restores, video-socket counters and converter reports.
 
 ### Safe updates
 
@@ -173,7 +205,7 @@ native receiver's converter reports.
 3. Upload the ZIP with the normal firmware update option, and wait until it finishes.
    Don't cut power while it installs.
 4. **Power-cycle the adapter**, then reconnect the phone.
-5. In the Tesla browser, open **https://www.zbox.link**. In **Video**, choose HEVC or
+5. In the Tesla browser, open **https://www.zbox.link**. On oc15, choose HEVC or
    H.264 and **Apply & reload**.
 
 Supported base: **Ownice T3 stock 2.9.11 / build 202402031913**. Older firmware (such as
@@ -213,11 +245,11 @@ verifies it, and applies the patches.
 # browser player + HTTPS fix + ChaCha20 TLS
 python3 -I tools/build_patch.py --out build/update_tesla.zip
 
-# complete HEVC package (as released): native receiver + NEON + browser files
+# complete HEVC candidate: native receiver + NEON + browser files
 python3 -m venv build/crypto-env
 build/crypto-env/bin/pip install -r tools/requirements-crypto-neon.txt
 build/crypto-env/bin/python -I tools/build_patch.py --native-hevc --native-video-diag \
-  --keep-compressed-video-focus --out build/update_tesla_hevc_2.9.11-oc15.zip
+  --keep-compressed-video-focus --out build/update_tesla_hevc_2.9.11-oc28.zip
 
 # native rollback package
 python3 -I tools/build_patch.py --restore-native --out build/restore_native.zip
@@ -227,16 +259,54 @@ Native builds need an ARM-capable Clang/LLD (LLVM 22); see
 [the native path](docs/CARPLAY_HEVC_NATIVE_PATH.md) and
 [crypto release instructions](docs/CRYPTO_RELEASES.md). Browser-only packages leave an
 installed native receiver (and its NEON optimization) untouched. `--native-only` is only
-for intentionally keeping the installed player files. Wi-Fi options: `--wifi-ht40`,
-`--wifi-ac`, `--wifi-diag`. Every package is versioned plain `2.9.11-ocN`; options are
-recorded in its `zq-build.txt`.
+for intentionally keeping the installed player files. Wi-Fi options are opt-in
+(`--wifi-ht40`, `--wifi-ac`, `--wifi-diag`). For fixed CA channel 44 on the
+RTL8821CS, [the stock driver startup test](docs/DEVICE_REFERENCE.md#stock-driver-startup-test-2911-oc287b1e5997a5b1)
+uses `--wifi-boot-ht40 --wifi-fast-boot` on a complete HEVC build. It requests
+40 MHz before hostapd starts and skips the initial AP shutdown. Keep these
+flags separate from the runtime width workaround and other Wi-Fi options.
+Every package is versioned plain `2.9.11-ocN`. Options are
+recorded in its `zq-build.txt`. Increment the oc number only for a release.
+Development builds retain oc28 and use the content hash to identify each revision.
+
+On BOX_1189B, the [CarPlay startup and playback trials](docs/CARPLAY_RECEIVER_COMPARISON.md)
+used the following complete build with the existing CA channel 44 setup.
+
+```sh
+build/crypto-env/bin/python -I tools/build_patch.py --firmware build/runtime/stock.zip \
+  --native-hevc --native-video-diag --keep-compressed-video-focus --native-view-areas \
+  --wifi-boot-ht40 --wifi-fast-boot --fast-carplay --out build/fast-carplay.zip
+```
+
+The paired two-layout build now includes the OpenSSL ARM Poly1305 authentication
+used in `oc28+4a7bc9412755` alongside ChaCha20 NEON. It accepts only the pinned
+receiver. Use `--no-arm-poly1305` to compare with the previous authentication path.
+See [verification and rollback](docs/CRYPTO_RESEARCH.md#arm-poly1305-in-the-oc28-receiver).
+
+`--fast-carplay` overlaps receiver and browser startup after serial and discovery
+checks. The two-area build requests 1920×1080 at 60 fps and switches the visible
+width to 1168 on supported narrow layouts. A silent-session restart can request
+1920×1078 to force a new stream. Both layouts and the selected DPI remain
+available at that height. For measurements only, `--trace-startup`
+samples boot stages, `--trace-cpu` samples CPU, radio and TCP counters and
+`--frame-timing` adds 49 bytes per HEVC picture to compare the stream timestamp
+and the receiver's monotonic clock. Leave these probes off for everyday use.
+The flags require a matching full installation.
 
 Flash a build over the adapter's web API, then power-cycle:
 
 ```sh
-tools/flash.sh update build/update_tesla_hevc_2.9.11-oc15.zip
+tools/flash.sh update build/update_tesla_hevc_2.9.11-oc28.zip
 tools/flash.sh status
 ```
+
+For USB, connect just the adapter to the computer with a data cable and run
+`tools/flash.sh --usb status` with ADB installed. The same `--usb` prefix
+works with the update and rollback commands. It forwards the adapter's HTTP and
+HTTPS ports temporarily, preserving the vendor installer and build checks.
+USB installation from oc15 to oc20 was verified on one adapter by build ID
+and byte comparison of the served player files. USB rollback remains untested.
+Keep USB power connected throughout installation and verification.
 
 ## Development
 

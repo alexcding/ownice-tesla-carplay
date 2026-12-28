@@ -1,5 +1,8 @@
 # CarPlay receiver update candidates
 
+For the oc28 player, see the [CarPlay receiver comparison](CARPLAY_RECEIVER_COMPARISON.md)
+for first-picture recovery, wireless startup timing, frame pacing and input.
+
 **Follow-up status, 2026-10-22:** no third-party receiver candidate below is
 a verified drop-in T3 upgrade. Separately, this repository's patch to the existing
 T3 receiver now provides observed HEVC playback in Mac Chrome on the owner's

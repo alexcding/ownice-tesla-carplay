@@ -35,7 +35,7 @@ requires that reboot.
 
 | Layer | Trigger | Action |
 |---|---|---|
-| Automatic | `z-link` (the receiver) exits 5 times within 120 s while a native install is active | The patched `z-link.sh` runs `/misc/zq-native/restore.sh`; the loop relaunches `z-link` with the stock files |
+| Automatic | `z-link` (the receiver) exits with a nonzero status 5 times within 120 s while a native install is active (oc27+) | The patched `z-link.sh` runs `/misc/zq-native/restore.sh`; the loop relaunches `z-link` with the stock files |
 | Restore package | Receiver runs but misbehaves | `build_patch.py --restore-native --out build/restore_native.zip`, then `tools/flash.sh update build/restore_native.zip` |
 | Full stock | Anything else | `tools/flash.sh rollback` reinstalls stock 2.9.11, which overwrites every native file and `z-link.sh` |
 
@@ -72,24 +72,53 @@ successful restore also removes `/data/local/tmp/zq_hevc` (the codec-selection f
 and the codec diagnostic `/zq-codec.txt`. Current restore also clears the four
 `/zq-video-{request,phone,sender,output}.txt` delivery checkpoints.
 
+## Receiver exit handling in oc27
+
+The oc25 supervisor counted every exit, including status 0. On the owner's
+adapter the log recorded five exits at 00:01:38 and a completed restore at
+00:01:39. The web build remained `2.9.11-oc25+b9fd3a9db71a`. Chrome later
+requested HEVC (mode 2) but decoded H.264. No per-exit codes were recorded,
+so the cause of those five exits is unknown.
+
+In stock 2.9.11, `libzlink-main.so` has an explicit `exit(0)` in `zlink_stop`
+at 0x37464–0x37466. The Bluetooth disconnect handler can call this routine
+at 0x3cd50. Counting every return as a crash can roll back working firmware.
+The oc27 supervisor inspects the receiver status immediately, logs the
+first clean stop and first five failures per supervisor run, and counts only
+nonzero statuses in a sliding 120-second window using Linux uptime. The
+one-second relaunch delay and backup verification are unchanged. A clean
+exit doesn't cancel earlier failures. A persistent fault that always exits
+with status 0 still needs manual intervention.
+
+The oc28 HEVC build `+effc0c354d14` skips that one-second sleep only
+after status 0 on an active install, with at least five ticks of whole-second
+uptime since launch and both player ports (9112 and 5002) listening.
+The first clean stop records `delay=0s` or `delay=1s` in the log. Rapid exits,
+missing readiness data, nonzero status and inactive installs retain the
+one-second wait. The failure window and restore trigger are unchanged.
+The packaged loop passed local simulated exits and restore tests. After
+USB installation and a power cycle, the owner's adapter logged its first
+clean stop with `delay=0s`. End-to-end reconnect time remains unmeasured
+for this revision.
+
+`tools/flash.sh --usb status` checks the last install/restore outcome in
+`zq-native.txt`. A build ID identifies web files. Confirm the actual stream
+codec separately after a power cycle.
+
 ## Validation status
 
-- Local simulation (scratch copy of the stock tree, macOS `sh`): install, restore,
-  reinstall, refusal on a non-stock file, mid-install failure, and the crash watchdog,
-  25 checks passing. The box runs BusyBox `ash`; the scripts use POSIX features only,
-  but that local simulation did not run under BusyBox. Installation has since
-  run on the owner's adapter; live restore/watchdog checks remain pending.
-- Native HEVC installation and stock-backup creation have run on the owner's box.
-  Live restore and crash-watchdog recovery have not been demonstrated. A separate
-  `--native-test` / `--restore-native` device exercise remains a useful recovery check.
-- Eighteen reproducible package tests (`tools/test_native_packages.py`)
+- Local shell tests run the packaged supervisor against a scripted receiver.
+  Ten clean exits keep the installation active. Five failures separated by
+  clean stops within 120 seconds run the real restore in a scratch tree.
+  BusyBox and the patched supervisor still need hardware verification.
+- Twenty-one reproducible package tests (`tools/test_native_packages.py`)
   cover HEVC install/restore, backup expansion, changed native files, corrupted
   backups, reinstall and package contents, including removal of the codec flag.
   Restore regressions cover missing/empty/malformed manifests, missing/corrupt
   first and last backups, preserving live files/recovery state on failure, old
   installed helpers and valid manifests without a trailing newline.
   The restore package propagates restore errors.
-- Limits: the watchdog sees only crashes. A receiver that hangs or that the iPhone
+- Limits: the watchdog counts failed exits. A receiver that hangs or that the iPhone
   rejects needs the restore package. A change that broke boot, the kernel or Wi-Fi
   would need FEL recovery; native packages here change none of those.
 

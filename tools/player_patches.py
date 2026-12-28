@@ -5,21 +5,73 @@ Shared by tools/dev_player.py (live proxy) and the firmware build. Each entry is
 """
 
 import sys
+from pathlib import Path
 
 SETTINGS_SCRIPT = "/zq-settings.js"
 
 PLAYER_HTML_PATCHES = [
+    # Keep the vendor's optional artwork out of the startup request queue.
+    # The bundle requests the actual images it displays on demand.
+    ("defer the stock image preload list",
+     '<title>TESLA</title>\n\n  <link rel="preload" href="/images/ic_hu_hs.webp"',
+     '<title>TESLA</title>\n\n  <template><link rel="preload" href="/images/ic_hu_hs.webp"', 1),
+    ("end the inert artwork list before loading player scripts",
+     '<link rel="preload" href="/images/bg_cl_big_disabled.webp" as="image" />\n  <script',
+     '<link rel="preload" href="/images/bg_cl_big_disabled.webp" as="image" /></template>\n  <script', 1),
     ("load in-car settings before the bundle",
      '<script type="module" crossorigin src="/assets/',
      f'<script src="{SETTINGS_SCRIPT}"></script>\n  <script type="module" crossorigin src="/assets/', 1),
 ]
 
-# Native HEVC builds only: hold player startup (and its INIT) until the HEVC
-# capability probe in zq-settings.js settles. Top-level await, so it is kept out
-# of the default package for browsers without it.
+# Reuse the vendor's geometry calculation for both UPDATE_INFO and local
+# window changes. Keep the stream dimensions and touch offsets in sync.
+_FIT = ('Fn/R.width<yt/R.height?(s.value=R.width,o.value=0):(s.value=0,o.value=R.height);'
+        'const Q=et.value===ft.IP_WIRELESS?R.width:R.content_width,ae=et.value===ft.IP_WIRELESS?R.height:R.content_height;')
+_SCALE = ('r.value=1/Math.max(Q/Fn,ae/yt),ls=Math.max(Q/Fn,ae/yt),'
+          'cs={ver:Math.abs(yt-ae*r.value)/2,hor:Math.abs(Fn-Q*r.value)/2}')
+
 HEVC_BUNDLE_PATCHES = [
-    ("wait for HEVC capability probe before player startup",
-     "const Gf=function(){", "await window.__zq.hevcReady;const Gf=function(){", 1),
+    # The native focus hook requests a new keyframe. Reuse that path without
+    # releasing focus, replacing the video socket or sending another INIT.
+    ("allow a bounded first-picture retry on a connected CarPlay control socket",
+     'n=__zq.videoSocket(`${i7}?_t=${new Date().getTime()}`,A)',
+     'n=__zq.videoSocket(`${i7}?_t=${new Date().getTime()}`,A,()=>{'
+     'if(f||e?.readyState!==lt.OPEN||g.value!==Se.STARTED||gs!==ft.CARPLAY_WIRELESS)return false;'
+     'Xn(!0);return true})', 1),
+    ("cache the live picture geometry for Tesla window changes",
+     _FIT + '__zq.streamFrame(Q,ae),A.postMessage({id:"UpdateFrame",w:Q,h:ae}),' + _SCALE,
+     'const fit=()=>{' + _FIT + _SCALE + ';return {w:Q,h:ae}};'
+     'const {w:Q,h:ae}=fit();zqFit=Q>0&&ae>0?fit:null;'
+     '__zq.streamFrame(Q,ae),A.postMessage({id:"UpdateFrame",w:Q,h:ae})', 1),
+    ("discard old stream geometry when the session ends",
+     'function an(_){g.value=_,',
+     'function an(_){if(_===Se.END||_===Se.WAIT_INIT||_===Se.VIDEO_LOST)zqFit=null;g.value=_,', 1),
+    # Control-open owns the initial INIT, even during an animated expansion.
+    # UPDATE_INFO may arrive after the last resize. Keep the new viewport
+    # for it without replacing an in-flight initial or recovery timer.
+    ("fit immediately and request a settled CarPlay aspect change after paint",
+     'function wt(){te("--- send init msg ---"),',
+     'let zqFit=null;function wt(event){'
+     'if(ms&&__zq.mode===2&&event?.zqRecovery===true){clearTimeout(uu);rf();return;}'
+     'if(event?.isTrusted&&ms&&__zq.carPlayLayout){'
+     'const size=a7();if(size.w>0&&size.h>0){Fn=size.w;yt=size.h;zqFit?.();Y.value=yt>=1100;'
+     '}__zq.resizeLayout(size,()=>!f&&e?.readyState===lt.OPEN&&g.value===Se.STARTED&&'
+     'gs===ft.CARPLAY_WIRELESS&&n?.zqPainted,rf);return;}te("--- send init msg ---"),', 1),
+    # Stock sends initial INIT through the 500 ms resize debounce. Keep that
+    # fallback if no session report arrives. Once the box tells us its state,
+    # initSize can choose the size without waiting for the rest of the timer.
+    ("remember the HEVC control-open INIT only",
+     'le.value=!1,wt(),yn(),tu(),nf(),',
+     'le.value=!1,wt(),zqOpenInit=ms&&__zq.mode===2?uu:null,yn(),tu(),nf(),', 1),
+    ("disarm the early send when INIT runs",
+     'let uu=-1;let zqFit=null;', 'let zqOpenInit=null,uu=-1;let zqFit=null;', 1),
+    ("clear initial timer marker before sending INIT",
+     'function rf(){({w:Fn,h:yt}=a7()),',
+     'function rf(){zqOpenInit=null,({w:Fn,h:yt}=a7()),', 1),
+    ("send the initial HEVC INIT as soon as session state is known",
+     'an(R.session_state),R.session_state===Se.STARTING?',
+     'an(R.session_state),zqOpenInit===uu&&(clearTimeout(uu),rf()),R.session_state===Se.STARTING?', 1),
+
 ]
 
 # Values come from window.__zq, defined by player/zq-settings.js.
@@ -44,32 +96,69 @@ BUNDLE_PATCHES = [
     ("frame rate (stock 30)", "fps:30", "fps:__zq.fps", 1),
     # Video mode sent as is_h264_mode: 0 JPEG, 1 H.264, 2 HEVC (zq-settings.js vmode).
     ("H.264 mode (stock JPEG)", "var Mf=0;", "var Mf=__zq.mode|0;", 1),
-    ("mouse hover is not a touch drag (only send moves while the button is held)",
+    # Bind only one input path. Pointer Events cover the whole gesture on
+    # modern browsers, including mice on devices with a touchscreen.
+    ("ignore hover on the fallback mouse path",
      "onMousemove:t[3]||(t[3]=l=>{e.handleMouseEvt(l,!0)})",
-     "onMousemove:t[3]||(t[3]=l=>{l.buttons&1&&!__zq.rawTouch&&e.handleMouseEvt(l,!0)})", 1),
-    # Raw touch (zq-settings.js): moves go out from pointerrawupdate, not from the
-    # rAF-aligned touchmove; down/up stay on the stock handlers.
-    ("touch moves come from __zq in raw touch mode",
-     "onTouchmove:t[6]||(t[6]=l=>{e.handleTouchEvt(l,!0)})",
-     "onTouchmove:t[6]||(t[6]=l=>{__zq.rawTouch?l.preventDefault():e.handleTouchEvt(l,!0)})", 1),
-    # Ra() also records the position the stock touchend reports.
+     "onMousemove:__zq.rawTouch?null:t[3]||(t[3]=l=>{l.buttons&1&&e.handleMouseEvt(l,!0)})", 1),
+    *[(f"automatic pointer input for {event}", f"on{event}:{handler}",
+       f"on{event}:__zq.rawTouch?null:{handler}", 1)
+      for event, handler in [
+          ("Mousedown", "t[2]||(t[2]=l=>{e.handleMouseEvt(l,!0)})"),
+          ("Mouseup", "t[4]||(t[4]=l=>{e.handleMouseEvt(l,!1)})"),
+          ("Touchstart", "t[5]||(t[5]=l=>{e.handleTouchEvt(l,!0)})"),
+          ("Touchmove", "t[6]||(t[6]=l=>{e.handleTouchEvt(l,!0)})"),
+          ("Touchend", "t[7]||(t[7]=l=>{e.handleTouchEvt(l,!1)})"),
+      ]],
     ("__zq gets the stock touch mapping and sender",
      "return{handleMouseEvt:wf,handleTouchEvt:yf,",
-     "return{zqTouch:__zq.touchSender(p=>ka(Ra({type:\"touchmove\",changedTouches:[p]})),(Q,ae)=>au(Q,ae,!0)),"
-     "handleMouseEvt:wf,handleTouchEvt:yf,", 1),
+     "return{zqTouch:__zq.touchSender(ka,au),handleMouseEvt:wf,handleTouchEvt:yf,", 1),
     ("worker gets the smooth-mode flag",
-     'A=new Worker("./worker.js")', 'A=new Worker("./worker.js?smooth="+(__zq.smooth?1:0))', 1),
+     'A=new Worker("./worker.js")', 'A=new Worker("./worker.js?smooth="+(__zq.smooth?1:0)),A.zqGeneration=0', 1),
+    # ClearBuffer already closes the decoder. Advance the generation on the
+    # page first so an in-flight worker note cannot restore the old picture.
+    ("clear the ended session in a single renderer reset",
+     'A==null||A.postMessage({id:"ClearBuffer"}),A.postMessage({id:"ResetRenderer"})',
+     'A?.postMessage({id:"ClearBuffer",generation:++A.zqGeneration})', 1),
+    ("identify subsequent renderer resets",
+     'A.postMessage({id:"ResetRenderer"})',
+     'A.postMessage({id:"ResetRenderer",generation:++A.zqGeneration})', 2),
     ("worker can request a video-socket resync and report stats",
      'A.onmessage=R=>{R.data.id=="render"&&g.value==Se.STARTED&&(l.value=!0)}',
      'A.onmessage=R=>{const D=R.data||{};D.id=="resync"&&(cn(),lu());D.id=="stats"&&(__zq.stats=D);'
      'D.id=="ws"&&__zq.onWorkerSocket(D);'
-     'D.id=="render"&&g.value==Se.STARTED&&(l.value=!0)}', 1),
+     'D.id=="render"&&R.currentTarget===A&&D.generation===A.zqGeneration&&'
+     'D.sock===(n?.zqSock??0)&&(n&&n.readyState===lt.OPEN&&(n.zqPainted=!0),'
+     'g.value==Se.STARTED&&(__zq.mode!==2||n?.zqPainted)&&(l.value=!0))}', 1),
+    # STARTED can precede the first picture by seconds. Keep the home UI until
+    # draw(), including when a still frame beats STARTED on the control socket.
+    # A new socket has no paint history. END clears the canvas on an old one.
+    ("show HEVC only once a picture is drawn",
+     'l.value=_===Se.STARTED,_!=Se.STARTED&&',
+     'n&&(_===Se.END||_===Se.VIDEO_LOST)&&(n.zqPainted=!1),'
+     'l.value=_===Se.STARTED&&(!ms||__zq.mode!==2||!!n?.zqPainted),_!=Se.STARTED&&', 1),
     # Socket recovery must not tell the phone to stop compressed video. The
     # native socket-close guard cannot suppress this separate control message.
     # Keep stock JPEG cleanup and all explicit focus controls unchanged.
     ("retain compressed video focus during player cleanup",
      'n=null,j.value="",l.value=!1,C.value=!1,Xn(!1)}function cu()',
      'n=null,j.value="",l.value=!1,C.value=!1,__zq.h264||Xn(!1)}function cu()', 1),
+    # Keep the six-second heartbeat. Retry only closed sockets. Give the
+    # receiver two early chances during boot, then return to 1 Hz. Never
+    # open another socket while a previous handshake is still in flight.
+    ("retry closed HEVC sockets without waiting for the heartbeat",
+     'function cu(){clearInterval(p),p=setInterval(',
+     'let zqRetry;function cu(){clearTimeout(zqRetry);'
+     'if(ms&&__zq.mode===2){let delay=250;const retry=()=>{'
+     'zqRetry=setTimeout(retry,delay=Math.min(delay*2,1000));'
+     'if(f||__zq.mode!==2)return;'
+     'if(!e||e.readyState===lt.CLOSED)ou();'
+     'if(e?.readyState===lt.OPEN&&(!n||n.readyState===lt.CLOSED))lu()};'
+     'zqRetry=setTimeout(retry,delay)}'
+     'clearInterval(p),p=setInterval(', 1),
+    ("stop HEVC retries on unmount",
+     'function ff(){clearInterval(p),p=null}',
+     'function ff(){clearTimeout(zqRetry),clearInterval(p),p=null}', 1),
     # Worker-owned video socket (zq-settings.js videoSocket): frames skip the main thread.
     ("video socket opened through __zq (worker-owned unless set to Page)",
      "n=new WebSocket(`${i7}?_t=${new Date().getTime()}`)",
@@ -90,6 +179,12 @@ BUNDLE_PATCHES = [
      "function ka(e){const Pd=document.documentElement,Zb=gs!=ft.CARLIFE_WIRELESS&&__zq.touchBounds(),"
      "t=Zb?Zb.w:en((Pd.clientWidth||document.body.clientWidth)*Ue),"
      "n=Zb?Zb.h:en((Pd.clientHeight||document.body.clientHeight)*Ue);", 1),
+    # Ra returns viewport coordinates. Undo the centered picture's margins
+    # before scaling to phone pixels. Keep the other projection modes intact.
+    ("subtract letterbox and pillarbox offsets for CarPlay taps and drags",
+     'const s=e.x+(gs==ft.CARLIFE_WIRELESS?-cs.hor:cs.hor),o=e.y+(gs==ft.CARLIFE_WIRELESS?-cs.ver:cs.ver),',
+     'const inset=gs==ft.CARPLAY_WIRELESS||gs==ft.CARLIFE_WIRELESS,'
+     's=e.x+(inset?-cs.hor:cs.hor),o=e.y+(inset?-cs.ver:cs.ver),', 1),
     # The stream size the bundle derives from UPDATE_INFO (content size for
     # some phone types): the same values its touch scale ls uses.
     ("touch bounds follow the bundle's own UPDATE_INFO stream size",
@@ -99,6 +194,56 @@ BUNDLE_PATCHES = [
     ("transfer frame buffer to worker instead of copying",
      'A.postMessage({id:"Data",data:Q})', 'A.postMessage({id:"Data",data:Q},[Q.buffer])', 1),
 ]
+
+
+VIEW_SETTINGS_PATCHES = [
+    ("load adapter DPI controls only with the paired native receiver",
+     'function buildUI() {',
+     (Path(__file__).resolve().parents[1] / "player/display-dpi.js").read_text() +
+     '\n  function buildUI() {\n    const dpiPanel = displayDpiPanel();', 1),
+    ("replace fixed stream resolution with physical display density",
+     '...group("Resolution", "res", RESOLUTIONS, draft, render),', 'dpiPanel.root,', 1),
+    ("read the adapter DPI on panel open", 'refreshWifi(updateInfo);',
+     'dpiPanel.refresh(); refreshWifi(updateInfo);', 1),
+    ("use the two-area display for wireless CarPlay",
+     'const win = {w, h};',
+     'if(hevc){w=1920;h=1080;}const win = {w,h};', 1),
+    ("migrate only streams outside the two supported canvas heights on first open",
+     'hevc && !lastWindow && differentLayout(held, win)',
+     'hevc && !lastWindow && !same(held, win) && !(held?.w === 1920 && held.h === 1078)', 1),
+    ("report view command status in the overlay",
+     'NATIVE_HEVC ? nativeReport : "", "Session "',
+     'NATIVE_HEVC ? nativeReport : "", z.areaStatus, "Session "', 1),
+]
+
+
+def view_area_patches():
+    controller = (Path(__file__).resolve().parents[1] / "player/view-areas.js").read_text()
+    return [
+        ("connect the layout controller to this player instance", 'let zqFit=null;',
+         'let zqFit=null;__zq.sendDpi=dpi=>{if(![100,120,140,160].includes(dpi)||e?.readyState!==lt.OPEN)'
+         'throw Error("DPI unavailable");He({message_id:me.REQUEST_VIDEO_FOCUS,video_focus_request:0x5b000000|(dpi<<8)})};' + controller +
+         'const zqAreas=createViewAreas({'
+         'ready:()=>!f&&e?.readyState===lt.OPEN&&g.value===Se.STARTED&&'
+         'gs===ft.CARPLAY_WIRELESS&&n?.zqPainted&&!!zqFit,'
+         'send:word=>He({message_id:me.REQUEST_VIDEO_FOCUS,video_focus_request:word}),'
+         'report:text=>{__zq.areaStatus=text},refresh:(focus=true)=>{const {w,h}=zqFit();'
+         '__zq.streamFrame(w,h);A.postMessage({id:"UpdateFrame",w,h});if(focus)Xn(!0)}});', 1),
+        ("clear pending switches when the old screen is gone",
+         '||_===Se.VIDEO_LOST)zqFit=null;', '||_===Se.VIDEO_LOST){zqFit=null;zqAreas.reset()}', 1),
+        ("select the visible frame and use it for both canvas fit and input",
+         'const fit=()=>{' + _FIT,
+         'if(gs===ft.CARPLAY_WIRELESS&&__zq.mode===2)zqAreas.attach(R.width,R.height,Fn,yt);'
+         'else zqAreas.reset();const fit=()=>{'
+         'const Q=gs===ft.CARPLAY_WIRELESS?zqAreas.width(R.width):'
+         'et.value===ft.IP_WIRELESS?R.width:R.content_width,'
+         'ae=gs===ft.CARPLAY_WIRELESS||et.value===ft.IP_WIRELESS?R.height:R.content_height;'
+         'Fn/Q<yt/ae?(s.value=Q,o.value=0):(s.value=0,o.value=ae);', 1),
+        ("switch areas on resize without sending INIT",
+         '__zq.resizeLayout(size,()=>!f&&e?.readyState===lt.OPEN&&g.value===Se.STARTED&&'
+         'gs===ft.CARPLAY_WIRELESS&&n?.zqPainted,rf);',
+         'if(gs===ft.CARPLAY_WIRELESS)zqAreas.schedule(size.w,size.h);', 1),
+    ]
 
 
 def apply(text, patches, strict=True):

@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>HEVC window change test</title>
+<style>body{font:15px system-ui;margin:0} iframe{border:0;transform:scale(.36);transform-origin:top left}</style>
+<output>Waiting for the player</output><br>
+<iframe src="player.html?late" width="1328" height="657"></iframe>
+<script>
+const view = document.querySelector("iframe");
+const result = document.querySelector("output");
+view.onload = () => {
+  const child = view.contentWindow;
+  const steps = [[600,1920,1100],[1800,1328,657],[3200,1920,1100],[5700,1280,800],[6600,1328,657]];
+  let before = 0, after = 0;
+  let early = false;
+  const requests = [];
+  child.addEventListener("resize", event => {
+    if (event.isTrusted) child.firstDraw == null ? before++ : after++;
+  });
+  for (const [ms,w,h] of steps) setTimeout(()=>{view.width=w;view.height=h},ms);
+  const timer = setInterval(()=>{
+    if (!child.firstDraw && child.initCount>1) early=true;
+    const size=child.__zq?.lastInit;
+    if (size) requests[child.initCount-1]=size.w+"×"+size.h;
+    result.textContent = child.document.title+" | resizes before draw "+before+" / after "+after+
+      " | requested "+requests.join(" → ");
+  },100);
+  setTimeout(()=>{
+    clearInterval(timer);
+    const ok = before>=3 && after>=2 && !early && child.firstDraw>4500 &&
+      requests.join(",")==="1328×658,1920×1080,1328×658" &&
+      child.__zq.kicks===0 && child.__zq.stats?.codec?.startsWith("hvc1");
+    result.textContent = (ok?"PASS":"FAIL")+" | "+result.textContent;
+  },8700);
+};
+</script>

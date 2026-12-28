@@ -1,0 +1,51 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CarPlay preview</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#101419;color:#f0f3fa;font:15px system-ui;height:100vh;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:12px;padding:12px 18px;flex-wrap:wrap}
+button{color:inherit;background:#28303c;font:inherit;font-weight:600;border:0;border-radius:9px;padding:9px 16px;cursor:pointer}
+button[aria-pressed=true]{background:#1666cf}
+output{color:#bdcce0;font-variant-numeric:tabular-nums}
+main{position:relative;flex:1;overflow:hidden}
+iframe{border:0;position:absolute;top:50%;left:50%;transform-origin:center}
+</style>
+<header><strong>CarPlay preview</strong>
+<button aria-pressed="true">Side window</button><button aria-pressed="false">Fullscreen 16:9</button>
+<output>Connecting</output></header>
+<main><iframe width="848" height="782" src="/player.html?timing" title="Live player"></iframe></main>
+<script>
+const player=document.querySelector("iframe"),stage=document.querySelector("main");
+const buttons=document.querySelectorAll("button"),statusLine=document.querySelector("output");
+function fit(){
+  const scale=Math.min(stage.clientWidth/player.width,stage.clientHeight/player.height);
+  player.style.transform="translate(-50%,-50%) scale("+scale+")";
+}
+new ResizeObserver(fit).observe(stage);
+let start,elapsed;
+buttons.forEach((button,i)=>button.onclick=()=>{
+  if(button.getAttribute("aria-pressed")==="true")return;
+  buttons.forEach(b=>b.setAttribute("aria-pressed",String(b===button)));
+  start=performance.now(); elapsed=null;
+  player.width=i?1920:848;player.height=i?1080:782;
+  fit();
+});
+setInterval(()=>{
+  const doc=player.contentDocument;
+  if(!doc)return;
+  const w=player.width,h=player.height;
+  const canvas=doc.querySelector("canvas");
+  const active=canvas && doc.elementFromPoint(w/2,h/2)===canvas;
+  const target=w+"×"+h;
+  const stream=active?canvas.width+"×"+canvas.height:"waiting";
+  const time=start==null?0:Math.round(performance.now()-start);
+  const area=player.contentWindow.__zq?.areaStatus || "";
+  const expected=area && w==="848" ? "1168×1080" : target;
+  const fallback=/unconfirmed|unsent|rejected/.test(area);
+  if(start!=null && stream===expected && active)elapsed??=time;
+  statusLine.textContent="Window "+target+"  ·  Canvas "+stream+(area?"  ·  "+area:"")+
+    (start==null || fallback?"":"  ·  "+(elapsed==null?"Switching "+time:"Canvas changed "+elapsed)+" ms");
+  document.title="CarPlay preview · "+doc.title+" · "+statusLine.textContent;
+},50);
+</script>

@@ -150,7 +150,7 @@ def getter(name, symbol, dereference=False):
 """
 
 
-def payload(elf, name, directory, diagnostics=False, keep_video_focus=False):
+def payload(elf, name, directory, diagnostics=False, keep_video_focus=False, view_areas=False, frame_timing=False):
     base = align(max(p[2] + p[5] for p in elf.ph if p[0] == 1))
     asm = ".syntax unified\n.thumb\n.text\n"
     cfiles, patches = [], []
@@ -199,6 +199,19 @@ zq_setup_exit:
             asm += getter(function, "addr_" + function)
         patches = [(0xcb4, bytes.fromhex("2de9f043"), "zq_screen_property"),
                    (0xed8, bytes.fromhex("2de9f04f"), "zq_screen_frame")]
+        if frame_timing:
+            # ARM Linux clock_gettime(CLOCK_MONOTONIC, timespec32).
+            asm += """
+.global zq_get_monotonic
+.thumb_func
+zq_get_monotonic:
+    push {r7, lr}
+    mov r1, r0
+    movs r0, #1
+    movw r7, #263
+    svc #0
+    pop {r7, pc}
+"""
         absolute = {}
     elif name == "z-tesla":
         cfiles = ["codec_mode.c"]
@@ -367,6 +380,116 @@ zq_diag_write_entry:
     }[name].split()
     if diagnostics and name == "libzlink-main.so":
         required += "fopen fclose fwrite access remove AirPlayReceiverSessionForceKeyFrame".split()
+    if view_areas and name == "z-tesla":
+        cfiles.append("save_dpi.c")
+        required += "fread rename fflush fileno fsync".split()
+        # Reserve 0x5Axxxx00 before stock truncates video_focus_request to
+        # a byte. Relay via the existing int32 control input channel. Neither
+        # the cached focus byte nor the session INIT changes for this command.
+        asm += """
+.global zq_area_dispatch
+.thumb_func
+zq_area_dispatch:
+    cmp r4, #0
+    bne 1f
+    tst r3, #255
+    bne 1f
+    lsrs r2, r3, #24
+    cmp r2, #0x5b
+    bne 2f
+    mov r0, r3
+    bl zq_save_dpi
+    b.w area_done
+2:
+    cmp r2, #0x5a
+    bne 1f
+    mov r0, r3
+    movs r1, #0
+    bl libzlink_key_event
+    b.w area_done
+1:  uxtb r2, r3
+    ldr r3, [r7]
+    b.w area_stock
+"""
+        patches.append((0x22938, bytes.fromhex("dab23b68"), "zq_area_dispatch"))
+        required.append("libzlink_key_event")
+        absolute.update(area_done=0x22989, area_stock=0x2293d)
+    if view_areas and name == "libzlink-main.so":
+        # The stock input dispatcher calls this handler for CarPlay only.
+        cfiles.append("view_control.c")
+        required.append("fread")
+        asm += """
+.global zq_display_size
+.thumb_func
+zq_display_size:
+    vmov r3, s15
+    str r3, [r7, #0x1c]
+    mov r0, r7
+    bl zq_display_dpi
+    b.w display_size_resume
+.global zq_area_input
+.thumb_func
+zq_area_input:
+    cbnz r1, 1f
+    tst r0, #255
+    bne 1f
+    lsrs r2, r0, #24
+    cmp r2, #0x5a
+    beq.w zq_area_control
+1:  push {r7, lr}
+    sub sp, #8
+    b.w area_key_resume
+"""
+        patches.append((0x6792e, bytes.fromhex("80b582b0"), "zq_area_input"))
+        patches.append((0x5907a, bytes.fromhex("17ee903a"), "zq_display_size"))
+        absolute["display_size_resume"] = 0x59081
+        absolute.update(area_key_resume=0x67933)
+    if view_areas and name == "libAirPlay.so":
+        cfiles.append("view_areas.c")
+        # ForceKeyFrame already crosses the DSO boundary. Reserve only a
+        # null callback + exact private context tag. Ordinary requests keep
+        # the original dictionary builder and return path.
+        constants["area_state"] = 0x59b30
+        asm += getter("zq_view_ready", "area_state")
+        constants["addr_zq_cf_true"] = elf.got("kCFLBooleanTrue")
+        asm += getter("zq_cf_true", "addr_zq_cf_true", True)
+        asm += """
+.global zq_area_config_entry
+.thumb_func
+zq_area_config_entry:
+    push {r0-r3, r12, lr}
+    add.w r0, r4, #0x48
+    bl zq_area_config
+    pop {r0-r3, r12, lr}
+    vldr s0, [r4, #88]
+    b.w area_config_resume
+.global zq_area_event
+.thumb_func
+zq_area_event:
+    cbnz r7, 1f
+    tst r8, #255
+    bne 1f
+    lsrs.w r2, r8, #24
+    cmp r2, #0x5a
+    bne 1f
+    mov r0, r5
+    ubfx r1, r8, #8, #1
+    tst r8, #0x800000
+    it ne
+    orrne r1, #2
+    bl zq_switch_area
+    b.w area_return
+1:  ldr r2, [sp, #0x14]
+    ldr r3, [sp, #0x10]
+    b.w area_normal
+"""
+        patches.append((0x1dd70, bytes.fromhex("059a049b"), "zq_area_event"))
+        patches.append((0x20f78, bytes.fromhex("94ed160a"), "zq_area_config_entry"))
+        absolute["area_config_resume"] = 0x20f7d
+        absolute.update(area_return=0x1dda1, area_normal=0x1dd75, zq_display_uuid=0x209b9)
+        required += ("CFGetInt64 CFArrayGetCount CFArrayGetValueAtIndex CFGetTypeID CFArrayGetTypeID "
+                     "CFDictionaryGetTypeID CFStringGetTypeID CFNumberCreateInt64 "
+                     "AirPlayReceiverSessionSendCommand").split()
     imports = elf.imports()
     for symbol, address in {**{s: imports[s] for s in required}, **absolute}.items():
         if not symbol.replace("_", "").isalnum():
@@ -397,6 +520,10 @@ zq_diag_write_entry:
     for source in [stub, *(SOURCES / f for f in cfiles)]:
         obj = directory / (source.stem + ".o")
         extra = ["-DZQ_DIAG"] if diagnostics and source.name == "screen_hevc.c" else []
+        if frame_timing and name == "libScreenStream.so":
+            extra.append("-DZQ_FRAME_TIMING")
+        if view_areas and source.name == "carplay_hevc.c":
+            extra.append("-DZQ_VIEW_AREAS")
         subprocess.run([compiler, *flags, *extra, "-c", str(source), "-o", str(obj)], check=True)
         objects.append(str(obj))
     script = directory / "payload.ld"
@@ -419,12 +546,23 @@ zq_diag_write_entry:
     return base, linked.section(".zqhevc"), patches, symbols
 
 
-def patch_native(name, original, directory, diagnostics=False, keep_video_focus=False):
+def patch_native(name, original, directory, diagnostics=False, keep_video_focus=False, view_areas=False, frame_timing=False):
     if name not in PINNED or hashlib.sha256(original).hexdigest() != PINNED[name]:
         raise ValueError(f"{name}: stock SHA-256 mismatch; refusing patch")
     elf = ELF(original)
-    base, code, patches, symbols = payload(elf, name, directory, diagnostics, keep_video_focus)
+    if view_areas and not (diagnostics and keep_video_focus):
+        raise ValueError("view areas require diagnostics and retained focus")
+    if frame_timing and not diagnostics:
+        raise ValueError("frame timing requires diagnostics")
+    base, code, patches, symbols = payload(elf, name, directory, diagnostics, keep_video_focus, view_areas, frame_timing)
     result = bytearray(original)
+    if view_areas and name == "libAirPlay.so":
+        # One zero-initialized capability word per receiver process, after
+        # stock BSS. Extend only the pinned non-executable writable segment.
+        rw = [i for i,p in enumerate(elf.ph) if p[0] == 1 and p[6] == 6 and p[2]+p[5] == 0x59b30]
+        if len(rw) != 1 or base < 0x59b34:
+            raise ValueError("unexpected AirPlay state layout")
+        struct.pack_into("<I", result, elf.e[5]+rw[0]*32+20, elf.ph[rw[0]][5]+4)
     changes = []
     for address, old, symbol in patches:
         offset = elf.offset(address, len(old))
@@ -456,6 +594,18 @@ def patch_native(name, original, directory, diagnostics=False, keep_video_focus=
         result.extend(struct.pack("<10I", *s))
     elf.e[6], elf.e[12] = table, len(elf.sh)
     struct.pack_into("<16sHHIIIIIHHHHHH", result, 0, *elf.e)
+    if view_areas and name == "z-tesla":
+        # A phone can connect before the browser. The INIT restart comparison
+        # ignores fps, so both boot paths must match the player's 60 fps target.
+        # Only the immediate in movs r2,#30 changes. Verify the adjacent
+        # context load and str r2,[r3,#0x28] for each path as well.
+        original_site = bytes.fromhex("7b68 1e22 9a62")
+        sites = (0x1eac2, 0x1eaf8)
+        for address in sites:
+            start = elf.offset(address - 2, len(original_site))
+            if result[start:start + len(original_site)] != original_site:
+                raise ValueError(f"unexpected boot FPS instructions at {address:#x}")
+            result[start + 2] = 60
     patched = ELF(result)
     if patched.imports() != elf.imports():
         raise ValueError("patch changed imports")
@@ -464,8 +614,14 @@ def patch_native(name, original, directory, diagnostics=False, keep_video_focus=
     report = {"file": name, "stock_sha256": PINNED[name],
               "patched_sha256": hashlib.sha256(result).hexdigest(),
               "payload_address": hex(base), "payload_bytes": len(code), "patches": changes}
+    if view_areas and name == "z-tesla":
+        report["boot_fps"] = {"old": 30, "new": 60, "addresses": list(map(hex, sites))}
     if diagnostics:
         report["diagnostics"] = True
+    if frame_timing and name == "libScreenStream.so":
+        report["frame_timing"] = True
+    if view_areas:
+        report["view_areas"] = True
     if keep_video_focus:
         report["keep_video_focus"] = True
         report["focus_retained_modes"] = [1, 2]
@@ -478,14 +634,17 @@ def main():
     p.add_argument("--input-dir", required=True, type=Path)
     p.add_argument("--out-dir", required=True, type=Path)
     p.add_argument("--diagnostics", action="store_true")
+    p.add_argument("--frame-timing", action="store_true")
     p.add_argument("--keep-video-focus", action="store_true")
+    p.add_argument("--view-areas", action="store_true",
+                   help="test the paired view-area hooks with diagnostics and retained focus")
     args = p.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     reports = []
     for name in PINNED:
         data, report = patch_native(name, (args.input_dir / name).read_bytes(),
                                     args.out_dir / (name + ".build"), args.diagnostics,
-                                    args.keep_video_focus)
+                                    args.keep_video_focus, args.view_areas, args.frame_timing)
         (args.out_dir / name).write_bytes(data)
         reports.append(report)
     print(json.dumps(reports, indent=2))

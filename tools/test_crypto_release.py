@@ -29,14 +29,17 @@ class ReleaseTests(unittest.TestCase):
 
     def test_all_native_hevc_variants_include_neon_and_preserve_hevc(self):
         with tempfile.TemporaryDirectory(prefix='crypto-releases-') as temporary:
-            for diag, focus in ((False, False), (False, True), (True, False), (True, True)):
-                with self.subTest(diagnostics=diag, focus=focus):
+            for diag, focus, views in ((False, False, False), (False, True, False),
+                                       (True, False, False), (True, True, False), (True, True, True)):
+                with self.subTest(diagnostics=diag, focus=focus, views=views):
                     output = Path(temporary)/f'{diag}-{focus}.zip'
                     options = ['--native-hevc']
                     if diag:
                         options += ['--native-video-diag']
                     if focus:
                         options += ['--keep-compressed-video-focus']
+                    if views:
+                        options += ['--native-view-areas', '--no-arm-poly1305']
                     self.build(output, *options)
                     with zipfile.ZipFile(output) as archive:
                         patched = archive.read('usr/z-loader/bin/z-tesla')
@@ -70,11 +73,62 @@ class ReleaseTests(unittest.TestCase):
                         self.assertEqual('native-video-diag' in info, diag)
                         self.assertEqual(hashlib.sha256(archive.read('misc/zq-native/OPENSSL-LICENSE')).hexdigest(),
                                          crypto.SOURCES['LICENSE'])
-                        if diag and focus:
+                        self.assertEqual('native-view-areas' in info, views)
+                        self.assertEqual('boot_fps' in tesla, views)
+                        if views:
+                            self.assertEqual(tesla['boot_fps'], dict(old=30, new=60, addresses=['0x1eac2','0x1eaf8']))
+                            self.assertEqual(hashlib.sha256(patched).hexdigest(),
+                                'a97b58e02d2f3158272255c5531692fc1dc83f98cd917b026fbd999455e679c1')
+                            self.assertEqual(manifest['base_sha256'],
+                                'ce0a876fb34a90cc8452ae2210888b6774bf4249a46064b2b51cb0e58871cbe7')
+                            for offset in (0xeac2, 0xeaf8):
+                                self.assertEqual(patched[offset:offset+4], bytes.fromhex('3c229a62'))
+                        elif diag and focus:
                             # oc12 converter-report filter; the live-tested oc10 receiver was
                             # 43e9b44dba7e87940fcdb1b4bd436973e247760c710799a77648f1f7b0d83c52.
                             self.assertEqual(hashlib.sha256(patched).hexdigest(),
                                 '8406352675df0e3ce88d1f06cc35e2ba4d4e3f42e913020b6016a39420ce43da')
+
+    def test_default_view_area_authentication_only_extends_pinned_neon_build(self):
+        import build_poly1305 as poly
+        from elftools.elf.elffile import ELFFile
+        import io
+        flags = ['--native-hevc', '--native-video-diag', '--keep-compressed-video-focus', '--native-view-areas']
+        with tempfile.TemporaryDirectory(prefix='arm-records-') as folder:
+            before, after = Path(folder)/'before.zip', Path(folder)/'after.zip'
+            self.build(before, *flags, '--no-arm-poly1305')
+            self.build(after, *flags)
+            explicit = Path(folder)/'explicit.zip'
+            self.build(explicit, *flags, '--arm-poly1305')
+            with zipfile.ZipFile(explicit) as requested, zipfile.ZipFile(after) as default:
+                self.assertEqual(requested.namelist(), default.namelist())
+                for path in default.namelist():
+                    self.assertEqual(requested.read(path), default.read(path), path)
+            with zipfile.ZipFile(before) as old, zipfile.ZipFile(after) as new:
+                name = 'usr/z-loader/bin/z-tesla'
+                a, b = old.read(name), new.read(name)
+                meta = json.loads(new.read('misc/zq-native/crypto-build.json'))
+                self.assertEqual(meta['chacha20'], json.loads(old.read('misc/zq-native/crypto-build.json')))
+                self.assertEqual(crypto.digest(a), poly.INPUT_SHA)
+                self.assertEqual(crypto.digest(b), poly.OUTPUT_SHA)
+                self.assertEqual(crypto.digest(b[len(a):]), poly.CODE_SHA)
+                self.assertEqual(meta['patched_sha256'], poly.OUTPUT_SHA)
+                self.assertIn(b'arm-poly1305', new.read('usr/z-loader/zjinnova/web/zq-build.txt'))
+                self.assertEqual(set(new.namelist()), set(old.namelist()))
+                allowed = {name, 'misc/zq-native/crypto-build.json', 'misc/zq-native/hevc-build.json',
+                           'usr/z-loader/zq-build', 'usr/z-loader/zjinnova/web/zq-build.txt'}
+                self.assertEqual({p for p in new.namelist() if old.read(p) != new.read(p)}, allowed)
+                elf = ELFFile(io.BytesIO(a))
+                sizes = elf['e_phoff'] + (elf.num_segments()-1)*32 + 16
+                original = bytearray(b[:len(a)])
+                original[sizes:sizes+8] = a[sizes:sizes+8]
+                for off, _, _ in poly.ORIGINAL.values():
+                    original[off:off+8] = a[off:off+8]
+                self.assertEqual(original, a)
+                with self.assertRaisesRegex(ValueError, 'unsupported'):
+                    poly.patch_binary(b, b[len(a):], meta['poly1305']['entries'])
+                with self.assertRaisesRegex(ValueError, 'payload mismatch'):
+                    poly.patch_binary(a, b[len(a):-1], meta['poly1305']['entries'])
 
     def test_web_only_preserves_installed_receiver_and_recovery_exceptions_are_explicit(self):
         with tempfile.TemporaryDirectory(prefix='crypto-preservation-') as temporary:

@@ -88,7 +88,10 @@ let smoothCounter = 0; // frames since the last delay re-evaluation
 let smoothFrameMs = 1000 / 60; // median frame interval, refreshed with the delay
 let lastShow = 0;
 let lastShownStamp = -1; // timestamp of the last frame drawn, to keep display order
-let pending = 0;
+const pending = new Map(); // Smooth timer -> frame, owned until draw or reset
+let renderGeneration = 0;
+let burstFrame = null, burstTimer = 0, lastDraw = -Infinity;
+let paced = 0, heldMs = 0;
 
 const stats = {inFrames: 0, inBytes: 0, shown: 0, late: 0, dropped: 0, resyncs: 0, decodeMs: 0, gaps: 0, keys: 0,
   params: 0};
@@ -298,7 +301,7 @@ function draw(source, w, h) {
   if (now - renderSince < 1000 || now - lastRenderNote >= RENDER_NOTE_INTERVAL) {
     if (renderSince < 0) renderSince = now;
     lastRenderNote = now;
-    self.postMessage({id: "render"});
+    self.postMessage({id: "render", generation: renderGeneration, sock: socketId});
   }
 }
 
@@ -313,6 +316,43 @@ function showFrame(frame) {
   lastShownStamp = frame.timestamp;
   draw(frame, frame.displayWidth, frame.displayHeight);
   frame.close();
+}
+
+// HEVC often comes in pairs a few ms apart after a radio delay. Space
+// the pair without buffering a full frame on normal 60 Hz input. Keep
+// at most one decoded frame, never time out compressed reference frames.
+function drawBurst(frame, canWait) {
+  flushBurst();
+  const now = performance.now();
+  // Leave a small margin for timer slippage on a 60 Hz display.
+  const wait = canWait ? Math.min(12, lastDraw + 16 - now) : 0;
+  if (wait < 2) {
+    lastDraw = now;
+    showFrame(frame);
+    return;
+  }
+  burstFrame = {frame, since: now};
+  burstTimer = setTimeout(flushBurst, wait);
+}
+
+function flushBurst() {
+  if (!burstFrame) return;
+  clearTimeout(burstTimer);
+  const {frame, since} = burstFrame;
+  burstFrame = null;
+  lastDraw = performance.now();
+  heldMs += lastDraw - since;
+  paced++;
+  showFrame(frame);
+}
+
+function resetBurst() {
+  if (burstFrame) {
+    clearTimeout(burstTimer);
+    burstFrame.frame.close();
+    burstFrame = null;
+  }
+  lastDraw = -Infinity;
 }
 
 function median(values) {
@@ -346,18 +386,18 @@ function scheduleFrame(frame, arrival) {
   const now = performance.now();
   let at = Math.max(arrival + smoothDelay, lastShow + smoothFrameMs * 0.9);
   if (at - now > MAX_DELAY) at = now + smoothDelay; // never let pacing build up latency
-  if (at <= now || pending >= MAX_PENDING) {
+  if (at <= now || pending.size >= MAX_PENDING) {
     if (at <= now) stats.late++;
     lastShow = now;
     showFrame(frame);
     return;
   }
   lastShow = at;
-  pending++;
-  setTimeout(() => {
-    pending--;
+  const timer = setTimeout(() => {
+    if (!pending.delete(timer)) return;
     showFrame(frame);
   }, at - now);
+  pending.set(timer, frame);
 }
 
 function onDecoded(frame) {
@@ -374,10 +414,18 @@ function onDecoded(frame) {
     stats.decodeMs = stats.decodeMs * 0.9 + (performance.now() - arrival) * 0.1;
   }
   if (SMOOTH && arrival !== undefined) scheduleFrame(frame, arrival);
+  else if (hevc) drawBurst(frame, arrival !== undefined && !decoder?.decodeQueueSize);
   else showFrame(frame);
 }
 
 function closeDecoder() {
+  resetBurst();
+  for (const [timer, frame] of pending) {
+    clearTimeout(timer);
+    frame.close();
+  }
+  pending.clear();
+  lastShow = 0;
   if (decoder && decoder.state !== "closed") decoder.close();
   decoder = null;
   codec = "";
@@ -600,6 +648,47 @@ function nativeReport(d) {
   return String.fromCharCode(...d.subarray(24, end));
 }
 
+// Experimental suffix SEI from ScreenStream. Keep the original clock
+// separate from WebCodecs timestamps until its units are established.
+const timeTag = "ownice-zq-time02";
+let previousTick, previousUs, tickArrival, clockSummary = "";
+const tickGaps = [];
+function removeTiming(d, now) {
+  const a = d.length - 49;
+  if (a < 6 || d[a] || d[a+1] || d[a+2] || d[a+3] !== 1 ||
+      d[a+4] !== 80 || d[a+5] !== 1 || d[a+6] !== 5 || d[a+7] !== 40 || d[a+48] !== 128) return d;
+  for (let i=0; i<16; i++) if (d[a+8+i] !== timeTag.charCodeAt(i)) return d;
+  const hex = String.fromCharCode(...d.subarray(a+24,a+48));
+  if (!/^[0-9a-f]{24}$/.test(hex)) return d;
+  const tick = BigInt("0x"+hex.slice(0,16));
+  const us = parseInt(hex.slice(16),16);
+  if (previousTick != null && now - tickArrival <= 250 && tick >= previousTick) {
+    tickGaps.push([Number(tick - previousTick), now - tickArrival,
+      us && previousUs ? ((us - previousUs) >>> 0)/1000 : NaN]);
+    if (tickGaps.length > 360) tickGaps.shift();
+  } else tickGaps.length = 0;
+  previousTick = tick;
+  previousUs = us;
+  tickArrival = now;
+  return d.subarray(0,a);
+}
+function screenTiming() {
+  if (tickGaps.length >= 8) {
+    const ticks = tickGaps.map(pair=>pair[0]);
+    const elapsed = tickGaps.reduce((sum,pair)=>sum+pair[1],0);
+    const scale = ticks.reduce((sum,v)=>sum+v,0) / elapsed;
+    const native = tickGaps.map(pair=>pair[2]);
+    const duration = native.reduce((a,b)=>a+b,0);
+    const receiver = duration>0 ? "Receiver "+(1000*native.length/duration).toFixed(1)+
+      " fps · p95 "+percentile(native,0.95).toFixed(1)+" ms · transit change "+
+      Math.round(elapsed-duration)+" ms\n" : "";
+    clockSummary = "Screen ticks p50/p95 " + median(ticks) + "/" + percentile(ticks,0.95) +
+      " · ~" + scale.toFixed(1) + " ticks/ms · n=" + ticks.length;
+    clockSummary = receiver + clockSummary;
+  }
+  return clockSummary;
+}
+
 function handleData(d) {
   const report = nativeReport(d);
   if (report) {
@@ -610,6 +699,7 @@ function handleData(d) {
   }
   stats.inBytes += d.length;
   lastData = performance.now();
+  d = removeTiming(d, lastData);
   lastJpeg = d.length >= 2 && d[0] === 0xff && d[1] === 0xd8;
   if (lastJpeg) drawJPEG(d);
   else decodeH264(d, lastData);
@@ -620,11 +710,16 @@ function handleData(d) {
 // frames go straight to the decoder instead of through the page's main
 // thread. The page only hears open/close/error and a throttled "frame" note.
 function socketNote(ev) {
-  self.postMessage({id: "ws", sock: socketId, ev});
+  const needsKey = ev === "frame" && !lastJpeg && waitingForKeyFrame && !hevcUnsupported;
+  self.postMessage({id: "ws", sock: socketId, ev, needsKey, generation: renderGeneration});
 }
 
 function openSocket(id, url) {
   closeSocket();
+  if (socketId && id !== socketId) closeDecoder();
+  previousTick = null;
+  clockSummary = "";
+  tickGaps.length = 0;
   socketId = id;
   lastFrameNote = -Infinity;
   let ws;
@@ -681,10 +776,14 @@ function closeSocket() {
 }
 
 async function drawJPEG(data) {
+  const generation = renderGeneration, id = socketId;
   try {
     const bitmap = await createImageBitmap(new Blob([data], {type: "image/jpeg"}));
-    draw(bitmap, bitmap.width, bitmap.height);
-    bitmap.close();
+    try {
+      if (generation === renderGeneration && id === socketId) draw(bitmap, bitmap.width, bitmap.height);
+    } finally {
+      bitmap.close();
+    }
   } catch (e) {
     sendLog(`jpeg error: ${e.message}`);
   }
@@ -694,6 +793,8 @@ setInterval(() => {
   self.postMessage({
     id: "stats",
     inFps: stats.inFrames,
+    paced, holdMs: stats.shown ? Math.round(heldMs * 10 / stats.shown) / 10 : 0,
+    screenTiming: screenTiming(),
     inKbps: Math.round((stats.inBytes * 8) / 1000),
     fps: stats.shown,
     decodeMs: Math.round(stats.decodeMs),
@@ -725,6 +826,7 @@ setInterval(() => {
     size: canvas ? `${canvas.width}x${canvas.height}` : "",
   });
   stats.inFrames = 0;
+  heldMs = paced = 0;
   stats.inBytes = 0;
   stats.shown = 0;
 }, 1000);
@@ -737,7 +839,11 @@ self.addEventListener("message", ({data: msg}) => {
       closeDecoder();
       sendLog("renderer ready");
       break;
+    case "ClearBuffer":
     case "ResetRenderer":
+      if (msg.id === "ClearBuffer" && ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+      renderGeneration = msg.generation ?? renderGeneration + 1;
+      lastFrameNote = -Infinity;
       closeDecoder();
       break;
     case "Data":
@@ -752,11 +858,13 @@ self.addEventListener("message", ({data: msg}) => {
     case "WsClose":
       if (msg.sock === socketId) closeSocket();
       break;
-    case "ClearBuffer":
-      if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
-      closeDecoder();
+    case "RetryVideo":
+      // The page may have been busy while a frame was already arriving.
+      if (msg.sock === socketId && socket?.readyState === WebSocket.OPEN &&
+          performance.now() - lastData > 3000) resync("silent socket after session change");
       break;
     case "UpdateFrame":
+      flushBurst();
       frameDimen = {w: msg.w, h: msg.h};
       break;
   }

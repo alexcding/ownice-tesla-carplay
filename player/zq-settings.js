@@ -15,7 +15,7 @@
   // vmode is the video mode sent to the box as is_h264_mode: 0 JPEG (local decode),
   // 1 H.264 passthrough, 2 HEVC passthrough. The box treats any non-zero value as
   // passthrough; the codec is decided by what the native receiver advertises (2 vs 1).
-  const DEFAULTS = {res: "auto", fps: 60, vmode: 1, smooth: false, sock: "worker", touch: "raw", debug: false};
+  const DEFAULTS = {res: "auto", fps: 60, vmode: NATIVE_HEVC ? 2 : 1, smooth: false, sock: "worker", debug: false};
   const AUTO_MAX_HEIGHT = 1200; // Model 3/Y screen height; S/X browser windows are smaller than 1300
   // Auto HD: the window size scaled up (by devicePixelRatio, at least 1.5x)
   // within DiPlay's ~3.7 MP budget for 50+ fps.
@@ -37,7 +37,8 @@
       const saved = JSON.parse(localStorage.getItem(KEY) || "{}");
       const value = saved && typeof saved === "object" ? saved : {};
       const vmode = value.vmode === undefined && typeof value.h264 === "boolean"
-        ? (value.h264 ? 1 : 0) : (value.vmode ?? DEFAULTS.vmode);
+        ? (value.h264 ? 1 : 0) : (value.vmode === undefined ? DEFAULTS.vmode : value.vmode);
+      delete value.touch; // Retire the old Raw/Stock picker, including saved overrides.
       return {...DEFAULTS, ...value, vmode};
     } catch (e) {
       return {...DEFAULTS};
@@ -53,52 +54,11 @@
   }
 
   const settings = load();
-  // Reject malformed stored modes; HEVC needs the matching native package.
-  if (![0, 1, 2].includes(settings.vmode) || (!NATIVE_HEVC && settings.vmode === 2)) settings.vmode = 1;
+  // The native receiver negotiates before the browser opens. Never let a
+  // stale preference or temporary decoder refusal flip it back to AVC.
+  if (NATIVE_HEVC) settings.vmode = 2;
+  else if (![0, 1].includes(settings.vmode)) settings.vmode = 1;
   delete settings.h264;
-
-  // Probe before the module sends INIT. Do not persist a decoder refusal as
-  // a browser-wide blacklist: resource exhaustion can be temporary.
-  const HEVC_PROBES = ["hvc1.1.6.L120.B0", "hev1.1.6.L120.B0"];
-  const hevcSupport = {ok: null};
-  const fallbackURL = new URL(location.href);
-  const forcedH264 = fallbackURL.searchParams.get("zq-h264") === "1";
-  let hevcBlocked = forcedH264 && settings.vmode === 2;
-  let hevcFailedBy = "";
-  function hevcFailed(by) {
-    if (hevcFailedBy) return;
-    hevcFailedBy = by;
-    hevcSupport.ok = false;
-    hevcBlocked = true;
-    if (settings.vmode !== 2 || window.__zq.mode !== 2) return;
-    // Session-only fallback: a URL flag, never the saved preference, so a new
-    // browser session probes HEVC again and selecting HEVC clears the flag.
-    fallbackURL.searchParams.set("zq-h264", "1");
-    applyReason("restart"); // the phone renegotiates H.264 in a new session
-    location.replace(fallbackURL.href);
-  }
-  const hevcReady = (async () => {
-    await Promise.resolve(); // __zq is published before a synchronous probe result
-    if (!NATIVE_HEVC || settings.vmode !== 2 || forcedH264) return;
-    const decoder = window.VideoDecoder;
-    if (!decoder) hevcSupport.ok = false;
-    else if (decoder.isConfigSupported) {
-      let timer;
-      try {
-        const results = await Promise.race([
-          Promise.all(HEVC_PROBES.map(codec => Promise.resolve().then(() =>
-            decoder.isConfigSupported({codec})).then(r => !!r.supported, () => null))),
-          new Promise(resolve => { timer = setTimeout(() => resolve([null]), 1500); }),
-        ]);
-        // A failed API call or timeout is inconclusive, not lack of support.
-        hevcSupport.ok = results.some(r => r === true) ? true : results.every(r => r === false) ? false : null;
-      } finally { clearTimeout(timer); }
-    }
-    if (hevcSupport.ok === false) {
-      hevcBlocked = true;
-      window.__zq.mode = 1;
-    }
-  })();
   if (DEV_PROXY) settings.debug = true;
 
   // Read the control socket's session messages (the box's view of the phone
@@ -106,7 +66,17 @@
   // listener on that socket; video is untouched.
   // since: when session_state last changed (the no-video recovery measures how
   // long the running session itself has been without video).
-  const ctrl = {state: null, since: 0, phone: null, boxMode: null, at: 0};
+  // First events on this page, in ms since navigation (including failed
+  // attempts). These distinguish a silent sender from a slow first decode.
+  const startup = {};
+  function startupLine() {
+    const ms = value => value == null ? "…" : value + " ms";
+    const input = settings.sock === "worker" ? " · video " + ms(startup.input) : "";
+    return "From load · INIT " + ms(startup.init) + input + " · draw " + ms(startup.draw);
+  }
+  let interruptedAt = null, lastReconnect = null;
+  const sessionHistory = [];
+  const ctrl = {state: null, since: 0, starts: 0, phone: null, boxMode: null, at: 0};
   if (window.WebSocket) {
     const NativeWebSocket = window.WebSocket;
     window.WebSocket = class extends NativeWebSocket {
@@ -123,7 +93,25 @@
           if (!m || typeof m !== "object") return;
           ctrl.at = performance.now();
           if (m.message_id === 11) {
-            if (m.session_state !== ctrl.state) ctrl.since = performance.now();
+            if (m.session_state !== ctrl.state) {
+              sessionHistory.push(m.session_state);
+              if (sessionHistory.length > 6) sessionHistory.shift();
+              if (ctrl.state === 4) interruptedAt ??= performance.now();
+              // END clears the renderer, but the worker socket can survive it.
+              // Frames from the previous session must not disarm the next one.
+              if (m.session_state === 6 || m.session_state === 8 || m.session_state === 0) {
+                const current = sockets.get(nextSocket);
+                if (current) {
+                  current.previousPicture ||= current.zqPainted;
+                  current.receivedVideo = false;
+                  current.needsKey = false;
+                  current.zqPainted = false;
+                  current.retries = 0;
+                }
+              }
+              ctrl.since = performance.now();
+              if (m.session_state === 4) ctrl.starts++;
+            }
             ctrl.state = m.session_state;
             ctrl.phone = m.phone_type;
           }
@@ -144,7 +132,7 @@
   const sockets = new Map(); // id -> stand-in
   let nextSocket = 0;
 
-  function videoSocket(url, worker) {
+  function videoSocket(url, worker, requestPicture) {
     if (worker && !worker.zqWake) {
       worker.zqWake = true;
       worker.addEventListener("message", onWorkerNote);
@@ -154,7 +142,10 @@
     const sock = {
       readyState: 0, // WebSocket.CONNECTING
       binaryType: "arraybuffer",
+      zqSock: id,
       worker,
+      requestPicture,
+      retries: 0,
       onopen: null,
       onmessage: null,
       onclose: null,
@@ -174,13 +165,18 @@
     return sock;
   }
 
-  function onWorkerSocket({sock: id, ev}) {
+  function onWorkerSocket({sock: id, ev, needsKey, generation = 0}) {
     const sock = sockets.get(id);
     if (!sock) return; // closed by the page already
     if (ev === "open") {
       sock.readyState = 1;
+      sock.openedAt = performance.now();
       if (sock.onopen) sock.onopen({});
     } else if (ev === "frame") {
+      if (generation !== (sock.worker.zqGeneration ?? 0)) return;
+      startup.input ??= Math.round(performance.now());
+      sock.receivedVideo = true;
+      sock.needsKey = needsKey;
       if (sock.onmessage) sock.onmessage({zq: true}); // frames arriving; data stays in the worker
     } else if (ev === "error") {
       if (sock.onerror) sock.onerror({});
@@ -201,15 +197,10 @@
     }
   }
 
-  // Raw touch: Chrome holds touchmove back until the next animation frame, so
-  // the bundle's drag handler runs up to a frame late. pointerrawupdate fires
-  // as soon as the input arrives. Moves of the finger that went down on the
-  // player go out from here through the bundle's own mapping and sender
-  // (touchSender); down/up stay on the stock handlers. A move that maps to the
-  // point already sent is skipped.
-  const rawTouch = settings.touch === "raw";
+  // One pointer owns the entire gesture. Keep the vendor mouse/touch handlers
+  // only on older browsers. Never wait for an animation frame to send input.
+  const rawTouch = typeof window.PointerEvent === "function";
   const MOVE_EVENT = "onpointerrawupdate" in window ? "pointerrawupdate" : "pointermove";
-  const TOUCH_SCREEN = "ontouchstart" in window || navigator.maxTouchPoints > 0; // the bundle ignores mice here
   const touchStats = {event: rawTouch ? MOVE_EVENT : "touchmove", moves: 0, sent: 0, delay: 0, since: 0};
   // Touch-to-frame: from a touch-down to the first video frame after a still
   // screen (worker "wake" note). The phone round trip, without decode/display.
@@ -217,8 +208,7 @@
   const wake = {down: 0, last: 0, samples: []};
   let touchMap = null;
   let touchSend = null;
-  let touchPointer = null;
-  let lastTouch = "";
+  let gesture = null;
 
   function touchSender(map, send) {
     touchMap = map;
@@ -226,7 +216,7 @@
   }
   // Debug/test: the phone coordinates a tap at client (x, y) maps to.
   function mapTouch(x, y) {
-    return touchMap ? touchMap({clientX: x, clientY: y}) : null;
+    return touchMap ? touchMap({x, y}) : null;
   }
 
   function countMove(e) {
@@ -236,31 +226,66 @@
 
   function onPointerDown(e) {
     const t = e.target;
-    if (!e.isPrimary || !t.closest || !t.closest(".player-box") || t.closest("#zq-btn, #zq-panel")) return;
+    if (gesture || !touchSend || !e.isPrimary || e.button !== 0 ||
+        !t.closest?.(".player-box") || t.closest("#zq-btn, #zq-panel, button, input, a")) return;
     wake.down = performance.timeOrigin + performance.now();
-    if (!rawTouch) return; // stock path: only measured
-    if (e.pointerType === "mouse" && (TOUCH_SCREEN || e.button !== 0)) return;
-    touchPointer = e.pointerId;
-    lastTouch = "";
+    if (e.cancelable) e.preventDefault();
+    const {x, y} = mapTouch(e.clientX, e.clientY);
+    gesture = {id: e.pointerId, x, y, raw: false, started: e.timeStamp};
+    touchSend(x, y, true);
+    // Keep releases outside the picture. Window listeners still work if the
+    // pointer has already gone up by the time capture is requested.
+    try { t.setPointerCapture(e.pointerId); } catch {}
   }
 
-  function onPointerEnd(e) {
-    if (e.pointerId === touchPointer) touchPointer = null;
+  function sendMove(e) {
+    const {x, y} = mapTouch(e.clientX, e.clientY);
+    if (x === gesture.x && y === gesture.y) return;
+    gesture.x = x;
+    gesture.y = y;
+    touchStats.sent++;
+    touchSend(x, y, true);
   }
 
   function onPointerMove(e) {
-    if (e.pointerId !== touchPointer || !touchMap) return;
+    if (!gesture || e.pointerId !== gesture.id) return;
+    if (e.timeStamp < gesture.started) return;
+    if (e.pointerType === "mouse" && !(e.buttons & 1)) return release();
+    // Some browsers expose raw updates but only dispatch pointermove.
+    // Once raw data arrives, ignore its frame-aligned duplicate.
+    if (e.type === "pointerrawupdate") gesture.raw = true;
+    else if (gesture.raw) return;
+    touchStats.event = e.type;
     countMove(e);
-    const {x, y} = touchMap({clientX: e.clientX, clientY: e.clientY});
-    const key = `${x},${y}`;
-    if (key === lastTouch) return;
-    lastTouch = key;
-    touchStats.sent++;
-    touchSend(x, y);
+    sendMove(e);
+  }
+
+  function release() {
+    if (!gesture) return;
+    const {x, y} = gesture;
+    gesture = null;
+    touchSend(x, y, false);
+  }
+
+  function onPointerEnd(e) {
+    if (!gesture || e.pointerId !== gesture.id) return;
+    // Up can contain the last sample of a quick swipe. Cancellation and
+    // lost capture can have zero coordinates, so use the last known point.
+    if (e.type === "pointerup") sendMove(e);
+    release();
   }
 
   function onWorkerNote(e) {
     const d = e.data;
+    if (d && d.id === "render") {
+      if ((d.generation ?? 0) !== (e.currentTarget?.zqGeneration ?? 0) ||
+          (d.sock && !sockets.has(d.sock))) return;
+      startup.draw ??= Math.round(performance.now());
+      if (interruptedAt != null && ctrl.state === 4) {
+        lastReconnect = Math.round(performance.now() - interruptedAt);
+        interruptedAt = null;
+      }
+    }
     if (!d || d.id !== "wake" || !wake.down) return;
     const ms = d.t - wake.down;
     wake.down = 0;
@@ -270,13 +295,17 @@
     if (wake.samples.length > 20) wake.samples.shift();
   }
 
-  window.addEventListener("pointerdown", onPointerDown, true);
   if (rawTouch) {
-    window.addEventListener(MOVE_EVENT, onPointerMove, true);
-    window.addEventListener("pointerup", onPointerEnd, true);
-    window.addEventListener("pointercancel", onPointerEnd, true);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("pointermove", onPointerMove, true);
+    if (MOVE_EVENT === "pointerrawupdate") window.addEventListener(MOVE_EVENT, onPointerMove, true);
+    for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+      window.addEventListener(type, onPointerEnd, true);
+    }
+    window.addEventListener("blur", release);
+    window.addEventListener("pagehide", release);
+    document.addEventListener("visibilitychange", () => { if (document.hidden) release(); });
   } else {
-    // stock path: only measured, for comparison
     window.addEventListener("touchmove", countMove, {capture: true, passive: true});
   }
 
@@ -309,15 +338,11 @@
   //            is the only one. The bundle fits the picture to the window. The
   //            box does not report its size before INIT, so a size remembered
   //            from another client's session still costs one restart (then it
-  //            is relearned); a remembered small size from another layout stays
-  //            until a real resize (connecting once wins over resolution). It
-  //            relies on session_state arriving before INIT (the bundle waits
-  //            500 ms; first in every recording).
-  //   resize:  a real window resize that changed the window asks for the window
-  //            size (full resolution); an unchanged one keeps the box's size.
-  //   restart: a size other than the box's, on purpose: the no-video recovery,
-  //            and Apply with an H.264 <-> HEVC change (the phone renegotiates
-  //            the codec in the new session instead of needing a reconnect).
+  //            is relearned). HEVC can reuse it only for a similar layout.
+  //   resize:  HEVC fits immediately, then requests a different aspect once
+  //            the window settles. Other modes retain the vendor debounce.
+  //   restart: request a different size for deliberate no-video recovery.
+
   const SESSION_KEY = "zq.session";
   let sessionSize = null; // {w, h} remembered from the last UPDATE_INFO (any page)
   let boxSize = null; // what the box holds, as this page knows it: last INIT sent or UPDATE_INFO
@@ -342,12 +367,12 @@
     pending = {reason, at: performance.now()};
   }
   // "Apply & reload" carries its reason to the next page load: "resize" for a
-  // new resolution or frame rate, "restart" for an H.264 <-> HEVC change.
+  // new resolution or frame rate. Ignore old codec-switch restarts.
   const APPLY_KEY = "zq.init-reason";
   let loadReason = "load";
   try {
     const r = sessionStorage.getItem(APPLY_KEY);
-    if (r === "resize" || r === "restart") loadReason = r;
+    if (r === "resize") loadReason = r;
     sessionStorage.removeItem(APPLY_KEY);
   } catch (e) {
     // blocked: the reload reuses the box's size until the next real resize
@@ -356,15 +381,48 @@
     try { sessionStorage.setItem(APPLY_KEY, reason); } catch (e) {}
   }
   const same = (a, b) => !!a && !!b && a.w === b.w && a.h === b.h;
+  // Ignore small toolbar and alignment changes. A real change requires
+  // the iPhone to lay out a new screen, which can restart CarPlay.
+  function differentLayout(a, b) {
+    return !!a && !!b && Math.abs(a.w * b.h - b.w * a.h) > 0.04 * Math.max(a.w * b.h, b.w * a.h);
+  }
+  // Chrome pauses at the outer display size during fullscreen animation,
+  // then reports the usable viewport after its toolbar appears. Committing
+  // that intermediate size costs a second phone reconnect.
+  const LAYOUT_SETTLE_MS = 1250;
+  let layout = null;
+  function resizeLayout(size, ready, send) {
+    // Resize is also fired during animation, minimize and reconnect. Never
+    // replace the initial INIT or a deliberate recovery timer.
+    layout = size.w >= 320 && size.h >= 240
+      ? {size, ready, send, after: performance.now() + LAYOUT_SETTLE_MS} : null;
+  }
+  function checkLayout() {
+    if (!layout || document.hidden || performance.now() < layout.after || !layout.ready()) return;
+    const {size, send} = layout;
+    layout = null;
+    if (!differentLayout(boxSize, size)) return;
+    requestInit("resize");
+    send();
+  }
   // Called by the patched bundle with the INIT size it computed (window based,
   // capped and 16-aligned); returns the size to send.
   function initSize(w, h) {
+    startup.init ??= Math.round(performance.now());
     const fresh = pending && performance.now() - pending.at <= REASON_TTL;
-    // A carried "restart" (codec change) outranks a resize at load: the
-    // resize may end at the size the box already holds.
-    const reason = loadReason === "restart" ? "restart" : fresh ? pending.reason : loadReason;
+    const reason = fresh ? pending.reason : loadReason;
     pending = null;
     loadReason = "load";
+    const hevc = window.__zq.carPlayLayout;
+    // Auto: near 16:9, fit an exact 16:9 stream within the capped size.
+    // Multiples of 32 give an aligned width and an even height.
+    if (hevc && !target && Math.abs(w / h * 9 / 16 - 1) <= 0.03) {
+      const units = Math.floor(Math.min(w / 32, h / 18));
+      if (units > 0) { w = units * 32; h = units * 18; }
+    }
+    // The phone rounds 649 lines to 650. Always request the same even
+    // height on first load and on reconnect, including before UPDATE_INFO.
+    if (hevc && h % 2) h++;
     const win = {w, h};
     const held = boxSize || (ctrl.state === 4 ? sessionSize : null);
     let out;
@@ -372,14 +430,16 @@
       // Any size other than the box's makes it restart the session: the
       // window's own size, or 2 px shorter when that is what it holds.
       out = same(held, win) || !held ? {w, h: h - 2} : win;
-    } else if (reason === "resize" && !same(lastWindow, win)) {
+    } else if ((reason === "resize" && (!same(lastWindow, win) || (hevc && differentLayout(held, win)))) ||
+               (hevc && !lastWindow && differentLayout(held, win))) {
       out = win;
     } else {
       out = ctrl.state === 4 && held ? held : win;
     }
     boxSize = {w: out.w, h: out.h};
     lastWindow = win;
-    touchSize = boxSize; // until this session's UPDATE_INFO gives the exact stream
+    // Until UPDATE_INFO the old picture still uses its original touch bounds.
+    if (!hevc || !touchSize) touchSize = boxSize;
     // For the debug overlay: what the last INIT asked for, and why.
     window.__zq.lastInit = {w: out.w, h: out.h, window: `${w}x${h}`, reason, state: ctrl.state};
     return out;
@@ -388,7 +448,12 @@
   // derives from UPDATE_INFO (streamFrame), else the size this page requested.
   let touchSize = null;
   function streamFrame(w, h) {
-    if (w > 0 && h > 0) touchSize = {w, h};
+    if (w > 0 && h > 0) {
+      // A delayed view-area acknowledgement can change the mapping after
+      // pointerdown. End the old drag at its last valid phone coordinate.
+      if (touchSize && (w !== touchSize.w || h !== touchSize.h)) release();
+      touchSize = {w, h};
+    }
   }
 
   window.__zq = {
@@ -404,8 +469,9 @@
     },
     maxh: target || (hd ? HD_MAX_HEIGHT : AUTO_MAX_HEIGHT),
     fps: settings.fps,
-    hevcReady,
-    mode: hevcBlocked ? 1 : settings.vmode,
+    mode: settings.vmode,
+    // Before the first phone report, preserve the outstanding control-open INIT.
+    get carPlayLayout() { return this.mode === 2 && (!ctrl.phone || ctrl.phone === 5); },
     h264: settings.vmode > 0, // compat: any non-zero mode is compressed passthrough
 
     smooth: settings.smooth,
@@ -418,10 +484,13 @@
     videoSocket,
     onWorkerSocket,
     workerGone,
+    resizeLayout,
+    receiverLines,
     initSize, // INIT size policy (patched bundle), see above
     streamFrame, // the bundle's UPDATE_INFO stream size (patched bundle)
     touchBounds: () => touchSize, // touch clamp bounds (patched bundle ka()); null: stock
     kicks: 0,
+    pictureRequests: 0,
   };
 
   // No-video recovery. After the phone has run a session with no player
@@ -429,39 +498,73 @@
   // opened), HEVC never resumes: a new video socket stays open with zero
   // messages and the keyframe request gets no answer. A same-size INIT does
   // not help; an INIT with a different size makes the box restart the CarPlay
-  // session, which recovers. So, when a running session's video socket has
-  // received nothing at all 8 s after opening, resend INIT with a different
-  // size (initSize "restart"), at most twice per page load, 20 s apart. A still
-  // screen after a working start is untouched: it has received messages.
-  const KICK_AFTER = 8000;
+  // session, which recovers. A healthy reload took ~4 s. Allow 5 s for
+  // the first connection and retain the full 8 s after a restart or resync.
+  const FIRST_VIDEO_WAIT = 5000;
+  const RECONNECT_WAIT = 8000;
   const KICK_INTERVAL = 20000;
   const KICK_LIMIT = 2;
   let lastKick = -Infinity;
+  let retriedSession = 0;
+  let initialRetryAt = null;
   setInterval(() => {
-    const s = window.__zq.stats;
+    if (!window.__zq.carPlayLayout || ctrl.state !== 4) return;
+    checkLayout();
+    // Only worker sockets have stand-ins. Use their live events: the 1 Hz
+    // stats can still say zero after the first frame or a socket replacement.
+    const sock = sockets.get(nextSocket);
+    if (!sock || sock.readyState !== 1 || sock.zqPainted || document.hidden) return;
     const now = performance.now();
-    // HEVC only: the blackout has only been seen with HEVC, and an H.264 or JPEG
-    // socket reopened on a still screen can legitimately wait for its first frame.
-    if (!s || settings.sock !== "worker" || window.__zq.mode !== 2 || ctrl.state !== 4) return;
-    // The session must itself have run that long: the box restarts it after an
-    // INIT whose size differs from the session's, and a socket opened before
-    // that restart is already old when the new session starts sending.
-    if (now - ctrl.since < KICK_AFTER) return;
-    // Video messages only: diagnostic reports (e.g. "zq dropped") are not video.
-    if (s.sockState !== 1 || s.sockVideoMsgs !== 0 || !(s.sockAgeMs > KICK_AFTER)) return;
+    const elapsed = now - Math.max(ctrl.since, sock.openedAt);
+    // The socket-open request can precede the phone's screen setup. Retry
+    // while waiting for a first picture, including delta-only input. Never
+    // use an idle decoder or the absence of motion to restart a painted page.
+    // A late delta can be the only packet on a still screen. The worker
+    // checks its keyframe timeout only on subsequent input. Allow one more
+    // request on this socket if input AFTER both retries still needs a key.
+    const lateDelta = sock.retries === 2 && sock.needsKey && now - sock.lastRequest >= 500;
+    const initial = elapsed >= [750, 2250][sock.retries] && elapsed < FIRST_VIDEO_WAIT;
+    if (sock.requestPicture && (initial || lateDelta) && sock.requestPicture()) {
+      sock.retries++;
+      sock.lastRequest = now;
+      sock.needsKey = false;
+      window.__zq.pictureRequests++;
+    }
+    if (sock.receivedVideo) return;
+    // Opening the browser on an already running phone can also produce
+    // an open but silent socket. Preserve the full initial grace period.
+    const first = ctrl.starts === 1 && nextSocket === 1 && !window.__zq.kicks;
+    const attached = first && sessionHistory.length === 1;
+    if ((sock.previousPicture || attached) && sock.retries >= 2 &&
+        elapsed >= (attached ? FIRST_VIDEO_WAIT : 4500) &&
+        ctrl.phone === 5 && retriedSession !== ctrl.starts) {
+      retriedSession = ctrl.starts;
+      if (attached) initialRetryAt = now;
+      sock.worker.postMessage({id: "RetryVideo", sock: nextSocket});
+      return;
+    }
+    // An old socket can survive a phone restart. Give both the running
+    // session and the open socket the full wait before changing INIT size.
+    if (initialRetryAt != null && ctrl.starts === 1 && nextSocket <= 2 && !window.__zq.kicks) {
+      // Limit the extra cost if the phone really needs a restart.
+      if (now - initialRetryAt < 2500 || elapsed < 1000) return;
+    } else if (elapsed < (first ? FIRST_VIDEO_WAIT : RECONNECT_WAIT)) return;
     if (window.__zq.kicks >= KICK_LIMIT || now - lastKick < KICK_INTERVAL) return;
     lastKick = now;
     window.__zq.kicks++;
     requestInit("restart");
-    window.dispatchEvent(new Event("resize")); // the bundle's resize handler resends INIT
-  }, 1000);
-  // A real resize asks for the window size. Registered before the bundle's own
-  // resize handler; our synthetic kick event is not trusted.
-  window.addEventListener("resize", e => { if (e.isTrusted) requestInit("resize"); });
+    // The watchdog already waited for video. Skip the window drag debounce.
+    window.dispatchEvent(Object.assign(new Event("resize"), {zqRecovery: true}));
+  }, 250);
+  // HEVC schedules its own resize after the window settles.
+  window.addEventListener("resize", e => {
+    if (e.isTrusted && gesture) release();
+    if (e.isTrusted && !window.__zq.carPlayLayout) requestInit("resize");
+  });
 
   const CSS = `
     /* CarPlay gets every touch: no browser pan/zoom gesture detection on the player */
-    .player-box{touch-action:none}
+    .player-box{touch-action:none;user-select:none;-webkit-user-select:none}
     /* match the vendor toolbar buttons (.settings-btn / .refresh-btn): a 30px icon on a gray pill */
     #zq-btn{display:inline-flex;align-items:center;justify-content:center;vertical-align:middle;
       width:86px;height:50px;margin-left:30px;padding:0;border-radius:26px;border:0;cursor:pointer;
@@ -480,6 +583,12 @@
     #zq-panel button.on{background:#105bf1;color:#fff}
     #zq-panel .apply{width:100%;margin-top:16px;background:#105bf1;color:#fff}
     #zq-panel .info{margin-top:12px;font-size:12px;color:#999;line-height:1.5;overflow-wrap:anywhere}
+    /* The browser can theme its own controls. The phone owns map colors. */
+    @media (prefers-color-scheme:dark){
+      #zq-panel{background:#191b20;color:#f4f6fa}
+      #zq-btn,#zq-panel button:not(.on):not(.apply){background:#343840;color:#eef1f6}
+      #zq-panel h4,#zq-panel .info{color:#c3c8d1}
+    }
     /* Debug overlay over the CarPlay picture: text only, never takes a touch */
     #zq-debug{position:fixed;top:8px;right:8px;z-index:99998;pointer-events:none;padding:6px 8px;
       border-radius:8px;background:#000a;color:#0f0;font:12px/1.35 ui-monospace,monospace;white-space:pre}
@@ -527,13 +636,54 @@
     return [`Wi-Fi ch ${wifi.channel}`, band, wifi.mode, wifi.country].filter(Boolean).join(" · ");
   }
 
-  const HEVC_NOTE = "HEVC is unavailable in this session; using H.264. Reconnect your phone if the picture stays black.";
+  const HEVC_NOTE = "HEVC decoding unavailable. Open the secure player in a browser with an HEVC decoder.";
 
   // Name the live stream codec for the stats readout, rather than assuming H.264.
   function codecName(codec) {
     if (/^(hvc1|hev1)\./.test(codec || "")) return "HEVC";
     if (/^avc1\./.test(codec || "")) return "H.264";
     return "";
+  }
+
+  // Read only while a diagnostic overlay is visible. Ignore stale failures
+  // from before the most recent completed install. Never echo arbitrary log text.
+  let nativeReport = "Receiver log pending";
+  let reportAt = -Infinity;
+  async function refreshReceiver() {
+    if (!NATIVE_HEVC || document.hidden || performance.now() - reportAt < 5000) return;
+    reportAt = performance.now();
+    try {
+      const response = await fetch("/zq-native.txt", {cache: "no-store", signal: AbortSignal.timeout(3000)});
+      if (!response.ok) throw Error();
+      const lines = (await response.text()).split("\n");
+      let build = "", event = "";
+      for (const line of lines) {
+        const installed = /install: installed ([0-9a-zA-Z.+-]+)/.exec(line);
+        const stop = /watchdog: z-link status=(\d+)(?: failures=(\d+))?/.exec(line);
+        if (installed) { build = installed[1]; event = ""; }
+        if (stop) event = stop[1] === "0" ? "Clean stop (0)" :
+          "Exit " + stop[1] + " · failures " + (stop[2] || "?");
+        if (line.includes("restore: stock native files restored")) event = "Stock receiver restored";
+        if (line.includes("restore aborted") || line.includes("restore incomplete")) event = "Restore failed";
+        if (line.includes("startup: HEVC setup failed")) event = "HEVC setup failed";
+      }
+      nativeReport = [build, event].filter(Boolean).join(" · ") || "Receiver log unavailable";
+    } catch { nativeReport = "Receiver log unavailable"; }
+  }
+
+  function receiverLines() {
+    refreshReceiver();
+    const z = window.__zq, s = z.stats;
+    const requested = ["JPEG", "H.264", "HEVC"][z.mode];
+    const live = ctrl.state === 4 && s && (s.jpeg ? "JPEG" : codecName(s.codec));
+    const init = z.lastInit;
+    const sent = init ? " " + init.w + "×" + init.h + " (" + init.reason + ")" : "";
+    const timing = interruptedAt != null ? "Reconnecting " + Math.round(performance.now() - interruptedAt) + " ms"
+      : lastReconnect != null ? "Last reconnect " + lastReconnect + " ms" : "";
+    return [
+      "Requested " + requested + sent + " · Receiving " + (live ? live + " " + (s.size || "") : "waiting"),
+      [NATIVE_HEVC ? nativeReport : "", "Session " + (sessionHistory.join(" → ") || "…"), timing].filter(Boolean).join(" · "),
+    ];
   }
 
   // Debug overlay text: what the stream is, whether data arrives and whether the
@@ -544,7 +694,7 @@
     // Raw control-message fields; their vendor meaning is not established.
     const box = `session_state ${ctrl.state ?? "?"} · phone ${ctrl.phone ?? "?"} · box mode ${ctrl.boxMode ?? "?"}` +
       ` · ctrl msg ${ago(ctrl.at ? Math.round(performance.now() - ctrl.at) : -1)}`;
-    if (!s) return `zq debug: no worker stats yet\n${box}`;
+    if (!s) return [...receiverLines(), box].join("\n");
     const open = s.sockAgeMs == null || s.sockAgeMs < 0 ? "" : ` ${Math.round(s.sockAgeMs / 1000)} s`;
     const kb = s.sockBytes == null ? "?" : Math.round(s.sockBytes / 1024);
     // In page socket mode the worker never sees the socket, so its counters stay 0.
@@ -556,16 +706,18 @@
     const codec = s.jpeg ? "JPEG" : `${codecName(s.codec) || "none"} ${s.codec || ""}`;
     const key = s.jpeg ? "keyframe n/a (JPEG)" : `keyframe ${s.waiting ? "WAITING" : "ok"}`;
     return [
+      ...receiverLines(),
       `codec ${codec} ${s.size || ""}`,
       `fps ${s.fps} shown / ${s.inFps} in · ${(s.inKbps / 1000).toFixed(1)} Mbps · decode ${s.decodeMs} ms · queue ${s.queue}`,
       `${key} · video input ${ago(s.inputAgeMs)} · params ${s.params ?? "?"} · keys ${s.keys}`,
       sockLine,
+      startupLine(),
       box,
-      `resyncs ${s.resyncs} · gaps ${s.gaps || 0} · restarts ${window.__zq.kicks}${s.smooth ? ` · delay ${s.delayMs} ms` : ""}` +
+      `resyncs ${s.resyncs} · gaps ${s.gaps || 0} · picture retries ${window.__zq.pictureRequests} · restarts ${window.__zq.kicks}${s.smooth ? ` · delay ${s.delayMs} ms` : ""}` +
         ` · mode ${["JPEG", "H.264", "HEVC"][window.__zq.mode]}`,
       ...(s.error ? [`decoder error ${s.error}`] : []),
       ...(s.nativeReports ? [`native ×${s.nativeReports}: ${s.nativeReport}`] : []),
-      ...(hevcBlocked ? [HEVC_NOTE] : []),
+      ...(s.hevcUnsupported ? [HEVC_NOTE] : []),
     ].join("\n");
   }
 
@@ -617,7 +769,8 @@
           .then(r => r.supported ? "✓" : "✗", () => "?"),
         new Promise(resolve => setTimeout(() => resolve("?"), 1500)), // never settled: unknown
       ]);
-      Promise.all([["HEVC", "hvc1.1.6.L120.B0"], ["H.264", "avc1.640020"]].map(([name, codec]) =>
+      const formats = NATIVE_HEVC ? [["HEVC", "hvc1.1.6.L120.B0"]] : [["H.264", "avc1.640020"]];
+      Promise.all(formats.map(([name, codec]) =>
         Promise.all([ask(codec, "prefer-hardware"), ask(codec, "prefer-software")])
           .then(([hw, sw]) => `${name} hw ${hw} sw ${sw}`)))
         .then(parts => { decoderPaths = parts.join(" · "); updateInfo(); });
@@ -633,12 +786,9 @@
       panel.replaceChildren(
         ...group("Resolution", "res", RESOLUTIONS, draft, render),
         ...group("Frame rate", "fps", [[30, "30"], [60, "60"]], draft, render),
-        ...group("Video", "vmode", NATIVE_HEVC
-          ? [[2, hevcBlocked ? "HEVC (retry)" : "HEVC (HD)"], [1, "H.264 (HD)"], [0, "JPEG (compatible)"]]
-          : [[1, "H.264 (HD)"], [0, "JPEG (compatible)"]], draft, render),
+        ...(NATIVE_HEVC ? [] : group("Video", "vmode", [[1, "H.264 (HD)"], [0, "JPEG (compatible)"]], draft, render)),
         ...group("Playback", "smooth", [[false, "Low latency"], [true, "Smooth"]], draft, render),
         ...group("Video socket", "sock", [["worker", "Worker (fast)"], ["page", "Page (stock)"]], draft, render),
-        ...group("Touch", "touch", [["raw", "Raw (fast)"], ["stock", "Stock"]], draft, render),
         // The dev proxy forces the overlay on, so the switch would do nothing there.
         ...(DEV_PROXY ? [] : group("Debug overlay", "debug", [[false, "Off"], [true, "On"]], draft, render)),
       );
@@ -646,18 +796,7 @@
       apply.className = "apply";
       apply.textContent = "Apply & reload";
       apply.onclick = () => {
-        if (draft.vmode === 2) {
-          const url = new URL(location.href);
-          url.searchParams.delete("zq-h264");
-          history.replaceState(null, "", url.href);
-        }
-        // H.264 <-> HEVC: restart the phone session so the codec switches now.
-        // JPEG keeps its documented disconnect/apply/reconnect procedure.
-        // Compared with the mode this page runs (the session HEVC fallback runs
-        // H.264 although HEVC is saved), which is the codec the session has.
-        const running = window.__zq.mode;
-        if (draft.vmode !== running && draft.vmode > 0 && running > 0) applyReason("restart");
-        else if (draft.res !== settings.res || draft.fps !== settings.fps) applyReason("resize");
+        if (draft.res !== settings.res || draft.fps !== settings.fps) applyReason("resize");
         save(draft);
         location.reload();
       };
@@ -666,7 +805,7 @@
       const codecHelp = document.createElement("div");
       codecHelp.className = "info";
       codecHelp.textContent = NATIVE_HEVC
-        ? "H.264 / HEVC changes take effect after you reconnect your phone. Reloading this page alone keeps the current codec. For JPEG, disconnect the phone before saving, then reconnect."
+        ? "This player always requests HEVC. The stream below shows the codec received from the phone."
         : "HEVC selection requires the native codec-switch package. Stream stats show the codec currently received.";
       panel.append(codecHelp, apply, info);
       updateInfo();
@@ -679,7 +818,7 @@
       const lines = [`Window ${document.documentElement.clientWidth}×${document.documentElement.clientHeight}` +
         ` @${window.devicePixelRatio || 1}x`, wifiLine(), touchLine(), wakeLine()];
       if (codecError) lines.push(codecError);
-      if (hevcBlocked) lines.push(HEVC_NOTE);
+      if (s?.hevcUnsupported || (NATIVE_HEVC && !window.VideoDecoder)) lines.push(HEVC_NOTE);
       if (s && s.error) lines.push(`Decoder error ${s.error}`);
       if (s && s.nativeReports) lines.push(`Native ×${s.nativeReports}: ${s.nativeReport}`);
       if (decoderPaths || (s && s.codec)) {
@@ -699,6 +838,7 @@
         const sock = settings.sock !== "worker" ? "page" : s.socket ? "worker" : "worker (closed)";
         lines.push(`Resyncs ${s.resyncs} · frame gaps ${s.gaps || 0} · socket ${sock}`);
       }
+      lines.push(startupLine());
       lines.push(`${PROJECT} · custom, unofficial`);
       lines.push(PROJECT_URL);
       info.replaceChildren(...lines.flatMap((l, i) => (i ? [document.createElement("br"), l] : [l])));
@@ -711,7 +851,6 @@
       document.body.append(overlay);
     }
     setInterval(() => {
-      if (window.__zq.stats?.hevcUnsupported) hevcFailed("decode");
       if (panel.classList.contains("open")) updateInfo();
       if (overlay) overlay.textContent = debugText();
     }, 1000);

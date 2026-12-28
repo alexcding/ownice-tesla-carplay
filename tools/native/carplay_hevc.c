@@ -19,6 +19,10 @@ static int hevc_enabled(void) {
 
 void *zq_info(void *info) {
     if (!info || !hevc_enabled()) return info;
+#ifdef ZQ_VIEW_AREAS
+    extern void zq_declare_areas(void *);
+    zq_declare_areas(info);
+#endif
     void *key = CFStringCreateWithCString(0, "hevcInfo", 0x08000100);
     if (!key) return info;
     void *hevc = CFDictionaryCreateMutable(0, 0, zq_dict_keys(), zq_dict_values());
@@ -37,6 +41,12 @@ void zq_setup(void *response) {
         void *hevc = CFStringCreateWithCString(0, "hevc", 0x08000100);
         if (features && hevc) {
             CFArrayAppendValue(features, hevc);
+#ifdef ZQ_VIEW_AREAS
+            /* SETUP negotiates the capability separately from the display
+             * geometry in /info. The phone can request these in either order. */
+            void *views = CFStringCreateWithCString(0, "viewAreas", 0x08000100);
+            if (views) { CFArrayAppendValue(features, views); CFRelease(views); }
+#endif
             CFDictionarySetValue(response, key, features);
         }
         if (hevc) CFRelease(hevc);

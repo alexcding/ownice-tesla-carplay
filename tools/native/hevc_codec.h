@@ -3,6 +3,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef ZQ_FRAME_TIMING
+#define ZQ_TIME_BYTES 49u
+#endif
+
 /* Own converter, independent of the vendor receiver. Output is always Annex B.
  * Configuration parsing is transactional: failure leaves the previous config.
  * The layout of this struct is private; screen_hevc.c adapts the vendor ABI. */

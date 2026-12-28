@@ -730,3 +730,143 @@ Installation/rollback commands require separate owner authorization. Reported
 version identifies installed files, not proof of the currently mapped binary.
 Long-duration stability, after-boot operation, and end-to-end performance remain
 to be checked; the five-minute functional trial does not replace those checks.
+
+## Authenticated video record costs on BOX_1189B
+
+On `2.9.11-oc28+cb3c1df9425c`, the video server on port 5002 selected TLS 1.3
+`TLS_CHACHA20_POLY1305_SHA256` with a certificate-verified client offering both
+AES-GCM suites first. Retain this preference. These results apply to the
+adapter-to-browser connection only.
+
+### Measurements
+
+Diagnostic `59c5b0286afe` ran three standalone builds of public OpenSSL 1.1.1w
+on the adapter. Each measurement is median process CPU time for five runs
+of 64 synthetic 16 KiB records with five bytes of associated data and a
+16-byte authentication tag. All nine combinations passed round-trip tests
+and the first ciphertext and tag matched a Node crypto reference digest.
+The tests exclude socket handling, the TLS state machine and real user data.
+
+| CPU milliseconds per MiB | ChaCha20-Poly1305 | AES-128-GCM | AES-256-GCM |
+|---|---:|---:|---:|
+| Generic C with ARM ChaCha20 | 22.59 | 139.75 | 167.21 |
+| Same build plus ARM Poly1305 | 18.33 | 138.95 | 167.75 |
+| OpenSSL ARM build | 17.84 | 55.84 | 70.44 |
+
+The first row approximates the current implementation mix. The installed
+vendor executable uses a different toolchain. The Poly1305-only change saved
+4.25 ms/MiB (18.8%). At the [observed 17.4 Mbit/s outgoing rate](CARPLAY_RECEIVER_COMPARISON.md),
+that implies about 8.8 ms CPU/s or **0.44 percentage points across two cores**
+if all those bytes were video. That rate includes other traffic. Frame rate,
+device-wide CPU savings and the iPhone link were not measured by this test.
+
+The sender embeds OpenSSL. Replacing the shared library would leave this
+path unchanged. The ARM build uses [OpenSSL's complete Poly1305 module](https://github.com/openssl/openssl/tree/OpenSSL_1_1_1w/crypto/poly1305)
+with matching initialization, update and finalization. Integration would
+require validation of the embedded calls and state layout, full release
+checks and a rollback test. No production authentication code changed.
+
+### Hardware and playback
+
+- The kernel inventory showed only `aes-generic` among the matching drivers.
+  The presence of an AES block in the [T113-S3 datasheet](https://dl.linux-sunxi.org/T113-S3/T113-S3_Datasheet_v1.6_20220303.pdf)
+  does not establish a usable AES-GCM provider on this firmware.
+- Linux reported `tx-scatter-gather`, `tx-generic-segmentation` and `rx-gro`
+  active on wlan0. Hardware TLS, TCP segmentation, hardware GRO and IP
+  checksum offloads were off and marked unchangeable. GSO and GRO are
+  software batching features. No driver options were changed.
+- The T113 exposes `cedar_dev` and `g2d`. HEVC passes through in compressed
+  form. Decoding on the adapter would introduce an unnecessary pixel stage.
+- A local Mac Chrome run with a synthetic 17.72 Mbit/s 1920×1080 HEVC stream
+  submitted all 360 frames at approximately 60 fps. Chrome traced 360
+  VideoToolbox outputs backed by shared images. The 95th percentile from
+  worker input to decoder output was 2.2 ms and the draw submission took
+  0.4 ms at p95. No resyncs or worker drops. The test excludes the phone,
+  radio, adapter, physical display refresh and Tesla browser.
+
+### Reproduction and recovery
+
+Use the [official 1.1.1w source archive](https://github.com/openssl/openssl/releases/tag/OpenSSL_1_1_1w)
+only for this isolated comparison. The builder checks its SHA-256 before
+extracting. Tested with LLVM 22 on PATH, Zig 0.17.1, Perl, make and the
+local ARM QEMU kernel and BusyBox under `build/runtime`. The browser test
+needs Node with `ws`, ffmpeg with libx265 and Chrome.
+
+```sh
+sh tools/bench_tls_records.sh build/tls-bench/openssl-1.1.1w.tar.gz
+# Set WORK to the new build/records.* directory printed above.
+python3 -I tools/build_record_bench.py "$WORK"
+# After a separately authorized run, save the named report as $WORK/device.txt.
+python3 -I tools/build_record_bench.py "$WORK" --read
+node tools/bench_hevc_browser.cjs
+```
+
+The builder rehearses the installer with dummy files in a network-isolated
+Cortex-A7 guest. It does not upload. Three owner-approved standalone USB
+tests left reports `zq-records-8274ca379531.txt`, `zq-offload-edf35a88c294.txt`
+and `zq-records-59c5b0286afe.txt` in the adapter web root. The last test
+includes both previous checks. Each installer refuses to overwrite its
+report. All completed with matching before/after checksums for the receiver,
+launcher, TLS configuration, version files and installer. No reboot or
+firmware rollback was needed. Preserve the installed build and restore
+archive for any future native work.
+
+## ARM Poly1305 in the oc28 receiver
+
+BOX_1189B was updated over USB from `2.9.11-oc28+cb3c1df9425c` to
+`2.9.11-oc28+4a7bc9412755` and rebooted using the adapter API. The new
+`--arm-poly1305` option retains the original ChaCha20 NEON stage, then adds
+the matched initialization, update and finalization functions from OpenSSL
+1.1.1w. Both cryptographic primitives now use ARM code. The embedded TLS
+stack, negotiation rules and AES implementations remain unchanged.
+
+The builder pins the existing NEON receiver, all three original routines,
+upstream inputs, compiled module and final receiver. The module extends
+the existing read/execute segment by 3,812 bytes. Its 240-byte state matches
+the embedded context size. It assumes a Cortex-A7 with NEON.
+The final receiver SHA-256 is
+`15ded63b38f50c6dce4cd8803ebb2bffa04772eec6f683a5729cfa5e38a27009`.
+The two build manifests and two build identity files are the only other
+differences from the previous ZIP. The earlier build was reproduced exactly.
+
+### Build and verify
+
+Use LLVM/LLD 22, OpenSSL with the `mac` command and the crypto environment.
+Additional pinned files in the offline source cache are `poly1305-armv4.pl`,
+`poly1305.c`, `poly1305_local.h` and `poly1305.h`.
+
+The paired `--native-view-areas` profile enables ARM Poly1305 by default.
+Explicit `--arm-poly1305` produces the same package contents. For comparisons,
+`--no-arm-poly1305` keeps the previous authenticated implementation and
+the required ChaCha20 NEON stage. Other build profiles are unchanged.
+
+```sh
+build/crypto-env/bin/python -I tools/build_patch.py --firmware build/runtime/stock.zip \
+  --native-hevc --native-video-diag --keep-compressed-video-focus --native-view-areas \
+  --wifi-boot-ht40 --wifi-fast-boot --fast-carplay --arm-poly1305 --out build/poly/arm.zip
+build/crypto-env/bin/python -I tools/test_crypto_release.py --firmware build/runtime/stock.zip
+build/crypto-env/bin/python -I tools/test_poly1305.py build/poly/arm.zip
+```
+
+- The packaged receiver passed 172 synthetic ARM authentication comparisons
+  with host OpenSSL, including fragmented input and checks for register
+  preservation, output bounds and context clearing. A 16 KiB authenticated
+  record matched the independent Node and OpenSSL benchmark digest.
+- Four release tests passed. All 21 package tests passed for both the
+  candidate and the previous test fixture. The package tests now account
+  for the explicitly selected early CarPlay and Wi-Fi boot options.
+- In an isolated Cortex-A7 guest, eight verified TLS 1.3 WebSocket upgrades
+  succeeded on the video port using a disposable local certificate.
+- After USB reboot, the build ID and four player files matched the archive.
+  The AP reported channel 44 at 40 MHz. All three player sockets negotiated
+  TLS 1.3 ChaCha20-Poly1305 with certificate verification and AES offered first.
+  The watchdog logged one early `z-link` exit with status 141, also observed
+  on prior builds. No stock restore was observed. A subsequent USB preview
+  decoded 98 live 1920×1080 HEVC frames via VideoToolbox on Mac Chrome.
+
+The 18.8% benchmark saving applies to synthetic authenticated records. The
+new receiver's sustained motion FPS, device-wide CPU savings, long-term
+stability and physical Tesla playback remain unmeasured. To revert this
+change, the previous complete package is archived privately as
+`build/flashed/update_tesla_hevc_2.9.11-oc28+cb3c1df9425c.zip`. Reinstall
+that exact package and reboot under the normal deployment approval rules.

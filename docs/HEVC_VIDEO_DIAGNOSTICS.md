@@ -5,7 +5,7 @@ oc12 section at the end). Older `-hevc`/`-hevc-neon` names are historical. Earli
 builds or the installed preview, not a different supported stock-firmware base.
 See [README](../README.md) for current package names and installation commands.
 
-Current status: complete `3.0-oc8-hevc-preview.1` is installed with owner authorization,
+Historical status: complete `3.0-oc8-hevc-preview.1` is installed with owner authorization,
 including the browser cleanup and rollback validation fixes. The version, install
 log and served browser-file bytes are verified; the required explicit reboot has
 not been performed. Prior HEVC playback/refresh checks passed in Mac Chrome.
@@ -914,3 +914,352 @@ codec change with the mode the page runs (`__zq.mode`), not the saved one, so
 "HEVC (retry)" from the session H.264 fallback restarts the session. A carried
 "restart" outranks a resize at load. The panel's decoder-path probes time out
 after 1.5 s ("?").
+
+### 2026-12-28 — oc23 candidate, missed HEVC start
+
+Installed adapter `2.9.11-oc20+84c55b73ae1f`, local oc23 player and real
+Wi-Fi WebSockets in the Mac in-app browser. Only the browser changed for
+these trials. The existing receiver focus hook requests a keyframe on
+acquisition. Immediate success from the API does not guarantee delivery.
+
+The worker socket can outlive END. Its old received-video flag previously
+disabled no-input recovery for the next phone session. Clear it and the
+picture/retry state at END, WAIT_INIT and VIDEO_LOST. Before the first draw,
+retry acquisition up to twice without releasing focus, reopening the socket
+or changing the requested size. Leave the existing fallback for silence.
+
+- Four normal reload/return observations reached a visible picture at 459,
+  357, 361 and 374 ms. None needed retries.
+- A local simulator withholding video until a later focus acquisition drew
+  at 1046 ms, with one INIT, one retry and no session restart.
+- In two Wi-Fi trials the local test worker discarded incoming video until
+  the first retry (four-second safety limit). Both skipped two VPS-leading
+  messages. Focus acquisition at 1523 and 2016 ms was followed by a visible
+  picture at 1702 and 2243 ms, respectively. Both kept session 4 and 864×780.
+  These are times from navigation. They do not prove the retry caused the
+  picture or that a silent iPhone will respond. Without the test filter the
+  final reload showed a picture at 617 ms.
+- No Tesla browser test or firmware installation for oc23. The early receiver
+  launch from oc22 remains unverified on hardware. No radio changes.
+
+#### 2026-12-28 · oc25 rollback and oc26–27 layout tests
+
+- The oc25 web build remained visible after native recovery. The log showed
+  five exits at 00:01:38 and stock restoration one second later. The old
+  supervisor recorded no exit codes. See [native recovery](NATIVE_ROLLBACK.md).
+- Before that fallback was diagnosed, the live Mac preview showed HEVC at
+  848×782. Nine trusted resize events changed the display rectangle only.
+  A 1920×1100 viewport drew the original picture at 1193×1100.
+- The oc26 local player requested new dimensions once the layout settled.
+  In Chrome on Wi-Fi, an 848×782 canvas changed to 1920×1080. The adapter
+  reported END → STARTING → STARTED. The new canvas became visible after
+  16.36 seconds. The waiting screen was visible during the interruption,
+  which a black-canvas counter alone does not measure. The decoded stream
+  was AVC. In the normal window, 16 resize events led to one stream change
+  from 992×650 to 1280×650. INIT requested mode 2, but decoding stayed AVC.
+- With oc27, a simulated HEVC first picture arrived at 4769 ms, after three
+  window changes. The player requested 1328×657 → 1920×1080 → 1328×657,
+  with the second request after the first picture and zero recovery kicks.
+  The simulator checks requested sizes using a fixed test frame. Actual
+  HEVC resolution renegotiation still needs a live receiver.
+
+#### oc28 · Chrome window and session timing
+
+The USB-installed build `2.9.11-oc28+ce56670620b7` was verified again after a
+power cycle. On one run the receiver reported STARTED without sending video.
+The player's recovery after focus retries requested 1280×648 instead of
+1280×650. The session ended and returned. HEVC resumed 15.642 s after the
+session ended, 27.169 s from page reload. The first draw was only 9 ms after
+video arrived. The receiver logged status 0 and native rollback did not occur.
+
+In live Chrome, one fullscreen transition requested 1280×800 followed by
+1280×678. The adapter restarted CarPlay twice. The second reconnect took
+15.101 s. In a local player revision (`2.9.11-oc28+6a284eca3638`, same
+receiver), the quiet period before a layout request was raised from 400 to
+1250 ms. In the repeated fullscreen test Chrome emitted four sizes in 650 ms,
+including 1280×800 for 567 ms before the toolbar returned. The single final
+request was 2720×1440 for the 1280×678 viewport with fixed 1440p selected.
+HEVC resumed 15.895 s after session end. The preceding exit from fullscreen
+required a single reconnect of 15.502 s. Resolution settings differed between
+these tests. These observations show the session delay, but do not identify
+which peer waited to reconnect. Tesla window timing remains unverified.
+
+#### oc28 · Where the reconnect time goes
+
+Three live Chrome layout changes with the local player took 15.502, 15.895
+and 15.445 s from END to picture. In the sampled transitions the adapter
+still reported END about 11 s in, then STARTING around 14 s. These are
+browser observations, not timestamps of phone requests. The earlier AVC
+layout test also took about 16 s. This is a session restart measurement,
+not a cold boot or a measure of HEVC decoder startup.
+
+In stock 2.9.11, `libzlink.so` at 0x17b74 sends restart command 6.
+The `libzlink-main.so` dispatch table at 0x4f0f0 maps command 6 to 0x4f29c,
+which calls `zlink_stop`. After reporting END (0x373c8), that path calls
+`usleep(500000)` twice (0x3744a and 0x37460), with control and Bluetooth
+cleanup between them, then exits successfully. The installed launcher
+adds another second before starting the next process. The initial mDNS
+wait runs outside the loop. These waits can overlap work on the phone.
+The remaining time cannot be attributed to either peer from these traces.
+
+USB-installed `2.9.11-oc28+effc0c354d14` keeps both native cleanup waits
+and skips the launcher second on eligible clean exits. See
+[receiver exit handling](NATIVE_ROLLBACK.md#receiver-exit-handling-in-oc27).
+After the power cycle the build ID and four web player files matched the
+package, and the first logged clean exit showed `delay=0s` at 00:00:35.
+This verifies the launcher decision. To measure the end-to-end effect, count
+INITs and compare END to first picture over repeated identical window changes
+with the same phone and resolution setting.
+
+#### Native resizing without a session restart
+
+Apple describes [dynamic screen resizing](https://developer.apple.com/videos/play/wwdc2019/252/?time=579)
+and [split-screen layout support](https://developer.apple.com/videos/play/wwdc2023/10150/).
+The receiver can declare multiple view areas for one display and change the
+active area while CarPlay stays connected. [Wireless reconnection](https://developer.apple.com/videos/play/wwdc2017/717/?time=1790)
+is a separate operation.
+
+The [DiPlay example](https://github.com/shihabal3amri/DiPlay/blob/main/docs/VIEW_AREAS.md)
+matches the desired window behavior. In OCBM, see the Rust source for
+[display declarations](https://github.com/lvalen91/ocbm/blob/main/crates/vendor/receiver/src/info.rs#L1116)
+and [area switching](https://github.com/lvalen91/ocbm/blob/main/crates/vendor/receiver/src/events.rs#L1431).
+These are references for different receivers. They do not establish
+compatibility with the T3.
+
+In this oc28 package, `libAirPlay.so` exports
+`AirPlayReceiverSessionSendCommand` and contains `widthPixels`, `heightPixels`
+and `displayUUID`. No literal `viewAreas`, `adjacentViewAreas`,
+`initialViewArea`, `requestViewArea` or `updateViewArea` was found in
+`libAirPlay.so`, `libzlink-main.so` or `libScreenStream.so`. This does not
+rule out dynamically constructed fields. The next experiment is to check
+the display description sent to the phone, then test two declared layouts
+and a host-initiated switch. Verify HEVC redraw, touch at all four corners
+and continuous STARTED state in both directions.
+
+#### Experimental oc28+e53c06b99fbc
+
+Build from the pinned 2.9.11 stock archive with the usual crypto environment.
+
+```sh
+build/crypto-env/bin/python -I tools/build_patch.py --firmware build/runtime/stock.zip \
+  --native-hevc --native-video-diag --keep-compressed-video-focus --native-view-areas \
+  --out build/views/update_tesla_hevc_2.9.11-oc28.zip
+node tools/test_view_areas.cjs build/views/update_tesla_hevc_2.9.11-oc28.zip
+```
+
+The browser test uses the same prerequisites as the [guest tests](../tools/guest/README.md).
+To run the isolated ARM tests, use `tools/native_hevc.py` with the four pinned
+stock inputs and `--diagnostics --keep-video-focus --view-areas`, then run
+`tools/test_native_hevc.py --build-dir` on that output directory.
+
+This build fixes the CarPlay stream at 1920×1080. The first migration from a
+different stored size may restart CarPlay once. While connected, a viewport
+narrower than 1.4:1 selects the leftmost 1168×1080 area. A wider viewport
+selects the full frame. A 240 ms debounce limits transient requests. A
+different side-window aspect ratio may leave margins.
+
+The HEVC info hook adds two areas and their safe rectangles to a single
+matching display. A private control value travels over the existing player
+connection and the int32 key field between processes. The receiver consumes
+it before normal CarPlay key handling. Both ends of the keyframe API reserve
+a null callback with that tagged context for view changes. The AirPlay side
+uses the main display UUID and submits `updateViewArea` via the existing
+command sender. A four-byte flag after the stock AirPlay writable segment
+tracks successful local declaration for this process. No phone acceptance is
+inferred from that flag. No new listener or credential is involved.
+
+The receiver writes the request tag, area index and immediate submission
+status as three hexadecimal words in `/zq-video-area.txt`. A matching zero
+status changes the worker crop and touch bounds together. The browser then
+requests a keyframe. A stale or failed response retains the full image when
+possible. Status −1 indicates no session, −2 no applicable declaration,
+−3 no display UUID and −4 command construction failure. The underlying
+sender can also return its own errors. If iOS ignores a submitted switch,
+the resulting crop may hide UI. Return to fullscreen and reinstall the
+previous full package if necessary. A native restore alone leaves the web
+player in place.
+
+The ARM tests exercise compiled hooks with mocked framework calls at two
+load addresses. Headless Chrome decoded a synthetic 1080p HEVC stream with
+one connection, one INIT and no recovery kicks through five layout commands,
+including a rejection and stale report. The test checks touch coordinates
+at the corners. It does not model iOS layout, link capacity or Tesla GPU
+performance. Verify an actual UI reflow, not just a change in canvas size.
+
+#### Live oc28+e53c06b99fbc and follow-up oc28+305164f5b98e
+
+After USB installation and a power cycle the build and four web files matched
+the package. With the owner's iPhone and the Mac Chrome USB preview, a first
+1920×1080 session drew at 15.290 s, 10 ms after input. One receiver exit
+with status 141 appeared in the log around initial connection. Its cause is
+unknown. The same status also appeared on the earlier launcher build.
+
+The canvas expanded in 623 ms, narrowed in 667 ms and expanded again in
+736 ms. The session stayed STARTED throughout those three changes. The
+sampler saw no black canvas. **The layout test failed.** The side window
+showed the left three columns of the five-column grid and clipped the dock.
+The player had been using the command sender's success code to choose a crop.
+That code confirms local submission only. The displayed size is the canvas
+size, which by itself tells us nothing about iPhone layout.
+
+The installed version enabled only HEVC in the AirPlay SETUP response.
+[DiPlay's SETUP](https://github.com/shihabal3amri/DiPlay/blob/main/shared/src/main/java/com/shilapi/xcertplay/airplay/AirPlaySession.kt#L1215)
+and [OCBM's feature negotiation](https://github.com/lvalen91/ocbm/blob/main/crates/vendor/receiver/src/session.rs#L789)
+also include `viewAreas`. The new build includes this feature, labels the
+main display type 110 and declares transition support on that display.
+The request uses the original display UUID, the target index, the other
+index as an adjacent area and a 300 ms duration. Compare
+[DiPlay's display and command definitions](https://github.com/shihabal3amri/DiPlay/blob/main/shared/src/main/java/com/shilapi/xcertplay/airplay/AirPlayInfoPlist.kt#L182).
+
+The video configuration hook at 0x20f78 reads the fixed-size header only
+on opcode 1. It tests the coded size and the candidate view rectangle
+at offsets 0x20–0x2c described in [OCBM's video pipeline notes](https://github.com/lvalen91/ocbm/blob/main/docs/carplay/06_AV_PIPELINE.md).
+The receiver's existing width and height loads at 0x20f78 and 0x20fac
+match a header start at r4+0x48. A tagged local query (bit 23) reads the last
+configuration without sending another command to the phone. The browser
+only clips to the narrower area after a 1168×1080 rectangle at the origin
+on a 1920×1080 stream. An unknown geometry keeps the full frame visible.
+If the phone never reports a rectangle in this format, the side view may
+remain letterboxed. The overlay distinguishes submitted and confirmed.
+
+The local ARM tests verify the SETUP list, declaration, input relay,
+command structure and video configuration test with mocked framework calls.
+The Chrome test uses seven synthetic transitions, including an ignored
+request and a stale status. Neither failure cropped the picture. These
+results cannot establish that the iPhone accepts the revised negotiation.
+
+#### Live resize passed on oc28+305164f5b98e
+
+After the power cycle the adapter's build marker and four player files
+matched the package. On the owner's T3 and iPhone, Mac Chrome over USB
+showed five columns at 1920×1080. In the 848×782 side window the receiver
+confirmed the 1168×1080 area. CarPlay drew four columns, moved Now Playing
+from the end of row one to the start of row two, and kept the entire dock,
+clock and battery visible. This verifies the narrower layout on this phone.
+
+The last round trip took 1832 ms to change the canvas to side mode and
+486 ms to expand it. Both kept session state 4. The sampler reported zero
+black runs across seven window resizes. These timings measure canvas changes.
+The 484 ms first picture was a warm page reload with CarPlay connected.
+Cold startup and the Tesla browser remain unverified on this build.
+
+#### Boot frame rate and live comparison on oc28+8b3380387062
+
+On the T3 the browser asked for 60 fps but a phone connected before the
+browser could still start at 30. The following addresses refer to stock
+2.9.11 Thumb code preserved in the two-area build.
+
+- `z-tesla` calls setup at 0x1c9d2. Both the saved geometry and fallback
+  branches store 30 at context +0x28 (0x1eac2 and 0x1eaf8). Browser INIT
+  later stores its FPS at 0x22d64, but the restart test at 0x226d8 compares
+  geometry and other settings without comparing this field. A subsequent
+  FPS-only change can leave an already running session untouched.
+- Session setup copies +0x28 to argument +8 at 0x2fd64. `libzlink.so`
+  copies it to message +0x18 at 0x170ba. `libzlink-main.so` stores it
+  at +0x90 at 0x4d81e. The calls at 0x3811c and 0x381ae pass that value
+  onward to `cp_server_start`, then `carplay_loop_start` and the display
+  builder at 0x58fd0. The setter at 0x5910c uses the third argument for
+  `maxFPS`. The physical dimensions at 0x59038–0x5907e are computed as
+  integer millimeters from pixels × 25.4 / 120. The previous player picker
+  changed pixel counts. The two-area build holds those dimensions fixed
+  and switches the visible rectangle at a viewport ratio of 1.4.
+- Only the two boot immediates change from 30 to 60 in the view-area
+  package. Reverting the two bytes in the finished receiver reproduces
+  the exact SHA-256 of the previous NEON-equipped executable. Neither the
+  browser nor the Wi-Fi configuration changed. Both startup branches use
+  a shared session configuration, so other projection modes need separate
+  testing. The normal non-view builds retain their previous boot policy.
+
+The ARM tests execute both boot branches through the session argument
+copy. `node tools/test_view_areas.cjs <zip> --fps60` also checks a
+1920×1080/60 INIT in headless Mac Chrome. Repeated synthetic HEVC intra
+pictures reached 60 input and 60 canvas draws per second, queue 0.
+
+After USB installation and a power cycle, the same iPhone and Mac Chrome
+USB preview switched from `hvc1.1.6.L120.B0` to `hvc1.1.6.L123.B0`.
+Alternating the last two home page indicators 16 times produced these
+one-second worker samples during motion. Partial and idle seconds are
+excluded. The browser counts video payload bytes and canvas draw calls.
+
+| Build | Incoming fps | Drawn fps | HEVC Mbps |
+|---|---|---|---|
+| +305164f5b98e | 29, 31, 29, 31 | 30, 30, 30, 30 | 10.34–11.04 |
+| +8b3380387062 | 51, 49, 54, 51, 47, 49 | 51, 49, 53, 52, 47, 49 | 12.17–15.78 |
+
+The new six-second sample totals 301 frames in and 301 drawn. Decode
+was around 2–3 ms, with queue 0 and no resyncs observed. Narrowing took
+1961 ms and expanding took 496 ms with zero sampled black runs. One
+`z-link` exit 141 at uptime 11 s preceded successful connection. Similar
+exits occurred on earlier builds. The cause remains unknown. These results
+do not measure Tesla display presentation, total Wi-Fi airtime, or adapter
+CPU load. A steady 60 fps under motion is still unproven. For rollback,
+reinstall the archived full +305164f5b98e package and power-cycle.
+
+#### CarPlay display density on oc28+c9b48293a9d9
+
+The paired build replaces the old resolution picker in the home screen's
+camera menu with **CarPlay DPI**. Choose 100, 120 (default), 140 or 160,
+press **Save DPI**, and power-cycle the adapter after the save is confirmed.
+The setting belongs to the adapter and is shared by browsers. Ordinary
+window resizing never writes this preference or changes density.
+
+| DPI | Display width × height in mm reported to CarPlay |
+|---|---|
+| 100 | 487 × 274 |
+| 120 | 406 × 228 |
+| 140 | 348 × 195 |
+| 160 | 304 × 171 |
+
+The paired player reserves the exact control value `0x5b000000 | (dpi << 8)`
+on the existing focus channel. The handler consumes the command before
+changing focus. Only the four listed values can replace the settings file.
+The sender flushes, syncs and closes a temporary file, then renames it to
+`zq-dpi.txt` in the adapter web root. The panel checks the saved value over
+HTTP before reporting success. The file records the requested preference.
+It cannot confirm a running iPhone's layout.
+
+At 0x5907a in `libzlink-main.so`, after the original size calculation,
+the hook changes only the two integer millimeter values for a 1920×1080
+CarPlay display. Missing or malformed preferences keep stock dimensions.
+The video, HID coordinates, view areas and 60 fps target are unchanged.
+iOS controls icon sizes and may group several values into one layout.
+The archived +8b3380387062 package ignores the setting. This build's
+native restore removes it after successful restoration.
+
+The ARM tests cover both load addresses, the four values, missing or
+invalid preferences, failed writes and preservation of the previous file.
+The headless Chrome fixture loads the stock stylesheet from
+`STOCK_FIRMWARE` (default `build/runtime/stock.zip`). It checks the menu
+against a mock receiver, including a missing acknowledgement. It also
+checks emitted drag coordinates at 25%, 50% and 75% of the rendered
+width in both layouts and when the view change fails. A viewport resize
+or an area change during a drag now releases the last valid coordinate.
+These tests do not establish the behavior of the phone's media slider.
+
+**Historical default check.** The display builder at 0x58fd0–0x59227
+was byte-identical in stock 2.9.11, oc16, oc25, oc27 and the +305164f5b98e
+and +8b3380387062 builds of oc28. Running the pinned stock ARM instructions
+from 0x59038 to 0x5917c with the property setter mocked yielded 270×152 mm
+for 1280×720, 145×132 for 688×626, 179×165 for 848×782, 406×228 for
+1920×1080 and 541×304 for 2560×1440. All use the same 120 DPI divisor.
+The stock web player scaled browser dimensions by 0.8, capped height at
+720 and aligned width up to 16 pixels. The earlier custom Auto setting
+used 1× with a 1200-line cap. A saved resolution override can therefore
+change apparent size without changing the receiver's density. The INIT
+field `aa_density` is separate from the CarPlay physical dimensions.
+
+USB installation of +c9b48293a9d9 returned success. The build ID and all
+four player files matched. The clock reset and the watchdog recorded one
+exit 141 at uptime 12 s. The reconnected preview received HEVC with the
+1168×1080 area confirmed. The adapter returned 404 for the DPI preference,
+consistent with the 120 default. After USB disconnected, Chrome loaded
+the matching new preview and displayed all four options. No override was
+written during this check. Physical-size changes on iOS remain unverified.
+
+The preview-only timing probe compared worker input with canvas draw
+submission over a rolling 360 intervals. One live sample showed 50.6 fps
+at both points, median spacing 16.2/16.3 ms and p95 36.2/36.3 ms.
+Both had 22 intervals longer than 33.34 ms and a longest gap near 233 ms.
+This sample did not isolate phone scheduling, deliberate still periods,
+radio stalls or adapter load. It does show that the longer gaps already
+existed at worker input. The counters exclude gaps above 250 ms.

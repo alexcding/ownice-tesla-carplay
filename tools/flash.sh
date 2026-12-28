@@ -1,5 +1,6 @@
 #!/bin/sh
-# Flash or roll back an Ownice T3 over its web UI (join the box's Wi-Fi first).
+# Use the adapter's installer over Wi-Fi or with --usb over ADB forwards.
+#   tools/flash.sh --usb status           # one USB adapter, no Wi-Fi required
 #
 #   tools/flash.sh status                 # show the box's current version
 #   tools/flash.sh update [zip]           # upload build/update_tesla.zip (or <zip>)
@@ -24,7 +25,34 @@ STOCK_URL="https://cdn.zjinnova.com/tesla/en/update_tesla0817.zip"
 STOCK_MD5="3a743be56b60df524825cffcf45238cd"
 STOCK_ZIP="$ROOT/build/stock_2.9.11.zip"
 
-CURL() { curl -s --noproxy '*' "$@"; }
+usb_http=
+usb_https=
+if [ "${1:-}" = --usb ]; then
+  shift
+  # Keep both requests on the same transport even if a second device
+  # appears. Only remove the ephemeral forwards created by this run.
+  transport=$(adb -d get-devpath)
+  case "$transport" in usb:*) ;; *) echo "Expected a USB adapter" >&2; exit 1 ;; esac
+  usb_adb() { adb -s "$transport" forward "$@"; }
+  cleanup_usb() {
+    if [ -n "$usb_http" ]; then usb_adb --remove "tcp:$usb_http" || true; fi
+    if [ -n "$usb_https" ]; then usb_adb --remove "tcp:$usb_https" || true; fi
+  }
+  trap cleanup_usb EXIT
+  trap 'exit 1' INT TERM HUP
+  usb_http=$(usb_adb tcp:0 tcp:80)
+  usb_https=$(usb_adb tcp:0 tcp:443)
+  BOX=3.3.3.3
+fi
+
+CURL() {
+  if [ -n "$usb_http" ]; then
+    curl -s --noproxy '*' --connect-to "$BOX:80:127.0.0.1:$usb_http" \
+      --connect-to "zbox.link:443:127.0.0.1:$usb_https" "$@"
+  else
+    curl -s --noproxy '*' "$@"
+  fi
+}
 
 md5of() {
   if command -v md5 >/dev/null 2>&1; then md5 -q "$1"; else md5sum "$1" | cut -d' ' -f1; fi
@@ -46,6 +74,20 @@ box_build() {
     *) [ -n "$b" ] && echo "(stale: $b)" ;;
   esac
   return 0
+}
+
+# Native rollback leaves the web version and build ID unchanged. Report
+# the latest completed filesystem action, not a claim about the live codec.
+native_status() {
+  CURL -k -m 4 --resolve "zbox.link:443:$BOX" "https://zbox.link/zq-native.txt?t=$(date +%s)" |
+    awk '
+      / install: installed / { state = "installed" }
+      / restore: stock native files restored/ { state = "stock" }
+      / restore: .*restore aborted| restore: restore incomplete/ { state = "failed" }
+      END {
+        if (state == "stock") print "WARNING: Stock native files restored. Web version does not prove HEVC is active."
+        if (state == "failed") print "WARNING: Native restore failed. Check zq-native.txt before rebooting."
+      }'
 }
 
 # Wait until the box reports the expected version and, when the package has
@@ -107,7 +149,7 @@ ensure_stock() {
 }
 
 case "${1:-status}" in
-  status)   echo "box: $(version) build $(box_build)" ;;
+  status)   echo "box: $(version) build $(box_build)"; native_status ;;
   update)   upload "${2:-$BUILD_ZIP}" ;;
   rollback) [ $# -ge 2 ] && upload "$2" || { ensure_stock; upload "$STOCK_ZIP"; } ;;
   *) echo "usage: $0 {status|update [zip]|rollback [zip]}" >&2; exit 1 ;;

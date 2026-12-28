@@ -19,11 +19,11 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_hevc import ELF, PINNED, branch
 
-from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM, UC_HOOK_CODE
+from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM, UC_HOOK_CODE, UC_HOOK_INTR
 from unicorn.arm_const import (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2,
     UC_ARM_REG_R3, UC_ARM_REG_R4, UC_ARM_REG_R5, UC_ARM_REG_R6, UC_ARM_REG_R7,
     UC_ARM_REG_R8, UC_ARM_REG_R9, UC_ARM_REG_R10, UC_ARM_REG_R11,
-    UC_ARM_REG_R12, UC_ARM_REG_SP, UC_ARM_REG_LR, UC_ARM_REG_PC)
+    UC_ARM_REG_R12, UC_ARM_REG_SP, UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_FPEXC, UC_ARM_REG_S0)
 
 REGS = [UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3,
         UC_ARM_REG_R4, UC_ARM_REG_R5, UC_ARM_REG_R6, UC_ARM_REG_R7,
@@ -58,6 +58,7 @@ def annex(*nals):
 FLAG = "/data/local/tmp/zq_hevc"
 MODE_FILE = "/data/local/tmp/local_is_h264"
 CODEC_STATUS = "/usr/z-loader/zjinnova/web/zq-codec.txt"
+DPI_FILE = "/usr/z-loader/zjinnova/web/zq-dpi.txt"
 DIAG_ROOT = "/usr/z-loader/zjinnova/web/zq-video-"
 REPORT_UUID = b"ownice-zq-diag01"
 DIAG_FILES = {k: DIAG_ROOT + k + ".txt" for k in ("request", "phone", "sender", "output")}
@@ -96,6 +97,8 @@ class Machine:
         self.reports = []
         self.callback_order = []
         self.keyframes = []
+        self.keys = []
+        self.commands = []
         self.focus_changes = []
         self.force_error = 0
         self.native_writes = []
@@ -114,9 +117,17 @@ class Machine:
         self.stop = 0x72000000
         self.completed_address = 0x72001000
         self.uc.hook_add(UC_HOOK_CODE, self.hook)
+        if name == "libScreenStream.so":
+            def sample_clock(uc, interrupt, _):
+                assert interrupt == 2 and uc.reg_read(UC_ARM_REG_R7) == 263
+                assert uc.reg_read(UC_ARM_REG_R0) == 1
+                self.put32(uc.reg_read(UC_ARM_REG_R1), 1, 48576999)
+                uc.reg_write(UC_ARM_REG_R0, 0)
+            self.uc.hook_add(UC_HOOK_INTR, sample_clock)
         self.boundary = None
         self.hit_stop = False
         if name == "libAirPlay.so":
+            self.apis[base + 0x209b8] = "copy_display_uuid"
             for i, key in enumerate(("kCFLDictionaryKeyCallBacksCFLTypes",
                                      "kCFLDictionaryValueCallBacksCFLTypes",
                                      "kCFLArrayCallBacksCFLTypes")):
@@ -165,6 +176,19 @@ class Machine:
         if obj[2] < 0: raise AssertionError("double CFRelease")
 
     def api(self, name, a, sp):
+        if name == "libzlink_key_event":
+            self.keys.append(tuple(a[:2])); return 0
+        if name == "copy_display_uuid":
+            self.put32(a[1], 0)
+            return self.object("str", "display-id")
+        if name == "AirPlayReceiverSessionSendCommand":
+            def decode(ptr):
+                kind, value, _ = self.objects[ptr]
+                if kind == "dict": return {k: decode(v) for k,v in value.items()}
+                if kind == "array": return [decode(v) for v in value]
+                return value
+            self.commands.append((a[0], decode(a[1]), a[2], a[3]))
+            return self.force_error
         if name == "stock_video_focus":
             self.focus_changes.append((a[0], a[1])); return 0
         if name == "puts": return 0
@@ -178,7 +202,7 @@ class Machine:
         if name == "fopen":
             path, mode = self.cstring(a[0]), self.cstring(a[1])
             self.file_calls.append((name, path, mode))
-            assert path in (FLAG, CODEC_STATUS, *DIAG_FILES.values()) and mode in ("r", "w")
+            assert path in (FLAG, CODEC_STATUS, DPI_FILE, DPI_FILE+".tmp", DIAG_ROOT+"area.txt", *DIAG_FILES.values()) and mode in ("r", "w")
             if self.fail_open or (mode == "r" and path not in self.files): return 0
             if mode == "w": self.files[path] = b""
             handle = self.allocate(bytes(16)); self.handles[handle] = path
@@ -187,16 +211,33 @@ class Machine:
             self.handles.pop(a[0])
             return -1 if self.fail_close else 0
         if name in ("unlink", "remove"):
-            path = self.cstring(a[0]); assert path in (FLAG, CODEC_STATUS, *DIAG_FILES.values())
+            path = self.cstring(a[0]); assert path in (FLAG, CODEC_STATUS, DPI_FILE+".tmp", *DIAG_FILES.values())
             self.file_calls.append((name, path))
             if self.fail_unlink or path not in self.files: return -1
             del self.files[path]; return 0
+        if name == "fread":
+            assert a[1] == 1 and self.handles[a[3]] == DPI_FILE
+            raw = self.files[DPI_FILE][:a[2]]
+            if raw: self.uc.mem_write(a[0], raw)
+            return len(raw)
+        if name == "rename":
+            src, dest = self.cstring(a[0]), self.cstring(a[1])
+            assert (src, dest) == (DPI_FILE+".tmp", DPI_FILE)
+            if self.fail_persist: return -1
+            self.files[dest] = self.files.pop(src)
+            return 0
+        if name in ("fflush", "fileno"):
+            assert self.handles[a[0]] == DPI_FILE+".tmp"
+            return 42 if name == "fileno" else 0
+        if name == "fsync":
+            assert a[0] == 42
+            return 0
         if name == "fwrite":
             assert a[1] == 1
             self.files[self.handles[a[3]]] += bytes(self.uc.mem_read(a[0], a[2]))
             return a[2]
         if name == "json_get":
-            assert self.cstring(a[1]) == "is_h264_mode"
+            assert self.cstring(a[1]) in ("is_h264_mode", "video_focus_request")
             return self.json_node
         if name == "stock_init_aux": return 0
         if name == "access":
@@ -228,7 +269,8 @@ class Machine:
             assert self.cstring(a[0]) == "sync"  # observed; never run on host
             return 0
         if name == "printf":
-            assert self.cstring(a[0]).startswith(("T113_h264_mode_write:", "T113_h264_mode_read:"))
+            assert self.cstring(a[0]).startswith(("T113_h264_mode_write:", "T113_h264_mode_read:",
+                                                  "message_video_focus_handle is_hu_video_focus_on"))
             return 0
         if name == "malloc":
             if self.fail_malloc: return 0
@@ -241,7 +283,15 @@ class Machine:
         if name == "ScreenStreamGetContext": return self.context
         if name == "CFEqual": return int(self.string(a[0]) == self.string(a[1]))
         if name == "CFDataGetTypeID": return 2
-        if name == "CFGetTypeID": return 2 if self.objects[a[0]][0] == "data" else 3
+        if name == "CFGetTypeID": return {"data":2,"dict":4,"array":5,"str":6}.get(self.objects[a[0]][0], 3)
+        if name == "CFDictionaryGetTypeID": return 4
+        if name == "CFArrayGetTypeID": return 5
+        if name == "CFStringGetTypeID": return 6
+        if name == "CFArrayGetCount": return len(self.objects[a[0]][1])
+        if name == "CFArrayGetValueAtIndex": return self.objects[a[0]][1][a[1]]
+        if name == "CFNumberCreateInt64":
+            assert a[1] == 0
+            return self.object("int", a[0])
         if name == "CFDataGetLength": return self.objects[a[0]][1][1]
         if name == "CFDataGetBytePtr": return self.objects[a[0]][1][0]
         if name == "CFGetInt64":
@@ -336,6 +386,174 @@ class Machine:
 
 
 class NativeHEVCTests(unittest.TestCase):
+    def timestamp_sei(self):
+        report = json.loads((BUILD / "libScreenStream.so.build/manifest.json").read_text())
+        return annex(b"\x50\x01\x05\x28ownice-zq-time02123456789abcdef000100000\x80") if report.get("frame_timing") else b""
+
+    def test_boot_fps_reaches_session_before_browser_init(self):
+        manifest = json.loads((BUILD / "z-tesla.build/manifest.json").read_text())
+        expected = 60 if manifest.get("view_areas") else 30
+        for base in (0, 0x18000000):
+            for saved in (True, False):
+                with self.subTest(saved=saved, base=base):
+                    m = Machine("z-tesla", base)
+                    ctx = m.allocate(bytes(0x400))
+                    frame = m.allocate(bytes(0x40))
+                    session = m.allocate(bytes(0x80))
+                    # Enter after the six preference getters. Missing width
+                    # takes the vendor's default geometry branch.
+                    m.put32(frame + 4, ctx, 2, 4096, 16, 160, 1080, 1920 if saved else 0)
+                    args = (0, 0, 0, 0, 0, 0, 0, frame)
+                    m.run(0x1ea90, args, boundary=base + 0x1e998)
+                    width, height = (1920, 1080) if saved else (1752, 1344)
+                    self.assertEqual(m.get32(ctx + 0x28)[0], expected)
+                    m.put32(frame + 0x10, session, ctx)
+                    m.run(0x2fd52, args, boundary=base + 0x2fd72)
+                    for off, value in enumerate((width, height, expected, 160)):
+                        self.assertEqual(m.get32(session + 4 * off)[0], value)
+
+    def require_views(self):
+        if not json.loads((BUILD / "libAirPlay.so.build/manifest.json").read_text()).get("view_areas"):
+            self.skipTest("view area package only")
+
+    def test_display_dpi_round_trip(self):
+        self.require_views()
+        for base in (0, 0x18000000):
+            files = {}
+            sender = Machine("z-tesla", base, files)
+            receiver = Machine("libzlink-main.so", base, files)
+            receiver.uc.reg_write(UC_ARM_REG_FPEXC, 1 << 30)
+            ctx = sender.allocate(bytes(512))
+            sender.json_node = sender.allocate(bytes(40))
+            frame = receiver.allocate(bytes(0x40))
+            def save(word):
+                sender.put32(sender.json_node + 24, word, 0)
+                sender.run(0x2290c, (123, ctx))
+                self.assertFalse(sender.focus_changes or sender.keys or sender.handles)
+            def check(dpi, width=1920, height=1080):
+                receiver.put32(frame+4, 60, height, width)
+                receiver.run(0x59038, (0,0,0,0,0,0,0,frame), boundary=base+0x59080)
+                self.assertEqual(receiver.get32(frame+4, 3), (60, height, width))
+                self.assertEqual(receiver.get32(frame+28, 2),
+                                 (height*254//(10*dpi), width*254//(10*dpi)))
+                self.assertFalse(receiver.handles)
+            check(120)
+            for dpi in (100, 120, 140, 160):
+                save(0x5b000000 | dpi << 8)
+                self.assertEqual(files, {DPI_FILE: f"{dpi}\n".encode()})
+                check(dpi)
+                check(dpi, height=1078)
+                check(120, height=1076)
+                check(120, 1280)
+            for word in (0x5b000000, 0x5b00ff00, 0x5b016400):
+                save(word)
+                check(160)
+            for failure in ("fail_persist", "fail_close", "fail_open"):
+                setattr(sender, failure, True)
+                save(0x5b006400)
+                self.assertEqual(files, {DPI_FILE:b"160\n"})
+                setattr(sender, failure, False)
+            for bad in (b"", b"140", b"140\n!", b"170\n", b"000\n"):
+                files[DPI_FILE] = bad
+                check(120)
+
+    def test_view_area_control(self):
+        self.require_views()
+        for base in (0, 0x18000000):
+            m = Machine("z-tesla", base)
+            ctx = m.allocate(bytes(512))
+            m.json_node = m.allocate(bytes(40))
+            m.put32(ctx + 0x48, 1)
+            m.put32(ctx + 0x6c, 1)
+            cp = Machine("libzlink-main.so", base)
+            cp.put32(base + 0xf1118, 1234)
+            for word in (0x5a123500, 0x5a123600):
+                m.put32(m.json_node + 24, word, 0)
+                m.run(0x2290c, (123, ctx))
+                self.assertEqual(m.keys.pop(), (word, 0))
+                self.assertEqual(m.get32(ctx+0x48)[0], 1)
+                self.assertEqual(m.focus_changes, [])
+                cp.run(0x6792e, (word, 0))
+                self.assertEqual(cp.keyframes, [(1234, 0, word)])
+                cp.keyframes.clear()
+                self.assertEqual(cp.files[DIAG_ROOT+"area.txt"].decode(),
+                                 f"{word:08x} {(word >> 8) & 1:08x} 00000000\n")
+            cp.put32(base + 0xf1118, 0)
+            cp.run(0x6792e, (word, 0))
+            self.assertTrue(cp.files[DIAG_ROOT+"area.txt"].endswith(b"ffffffff\n"))
+            for key in (0, 1, 14, 0x5a000001):
+                cp.run(0x6792e, (key, 0), boundary=base+0x67932)
+            for focus in (0, 1, 0x5a000001):
+                m.put32(m.json_node + 24, focus, 0)
+                m.run(0x2290c, (123, ctx))
+                self.assertEqual(m.focus_changes.pop(), (ctx, focus & 255))
+            self.assertFalse(m.keys)
+
+    def test_view_area_declaration_and_event(self):
+        self.require_views()
+        for base, height in ((0,1080), (0,1078), (0x18000000,1080), (0x18000000,1078)):
+            m = Machine("libAirPlay.so", base, {FLAG:b""})
+            m.uc.reg_write(UC_ARM_REG_FPEXC, 1 << 30)
+            boolean = m.object("bool", True)
+            m.put32(base+m.elf.got("kCFLBooleanTrue"), 0x700ff030)
+            m.put32(0x700ff030, boolean)
+            def declare(width, h=height):
+                fields = {"widthPixels":m.object("int",width), "heightPixels":m.object("int",h)}
+                displays = m.object("array", [m.object("dict",fields)])
+                info = m.object("dict", {"displays":displays})
+                m.put32(m.top + 0x10ec, *range(8), m.stop | 1)
+                self.assertEqual(m.run(0xf944, (0, 0, 0, 0, info)), info)
+                return fields, info
+            fields, info = declare(1920)
+            value = lambda ptr: m.objects[ptr][1]
+            self.assertEqual(value(fields["type"]), 110)
+            self.assertEqual(fields["viewAreaTransitionControl"], boolean)
+            self.assertEqual(value(fields["initialViewArea"]), 0)
+            self.assertEqual(value(value(fields["adjacentViewAreas"])[0]), 1)
+            areas = value(fields["viewAreas"])
+            self.assertEqual(len(areas), 2)
+            for i, w in enumerate((1920,1168)):
+                area = value(areas[i])
+                self.assertNotIn("viewAreaTransitionControl", area)
+                self.assertEqual(value(area["safeArea"])["drawUIOutsideSafeArea"], boolean)
+                for rect in (area, value(area["safeArea"])):
+                    self.assertEqual([value(rect[k]) for k in ("originXPixels","originYPixels","widthPixels","heightPixels")],
+                                     [0,0,w,height])
+            m.release(info)
+            m.release(boolean)
+            hdr = m.allocate(bytes(256))
+            other = 1078 if height == 1080 else 1080
+            for origin,width,h,area_h,expected in [
+                (0,1920,height,height,1), (1,1168,height,height,1),
+                (0,1168,other,other,1), (0,1168,height,other,1),
+                (0,0,height,height,1), (0,1168,height,height,1168),
+            ]:
+                m.uc.mem_write(hdr+0x58, struct.pack("<8f",1920,h,0,0,origin,0,width,area_h))
+                m.run(0x20f78, (0,0,0,123,hdr), boundary=base+0x20f7c)
+                self.assertEqual(m.uc.reg_read(UC_ARM_REG_R3),123)
+                self.assertEqual(m.uc.reg_read(UC_ARM_REG_S0),0x44f00000)
+                self.assertEqual(m.run(0x1dd50, (1234,0,0x5a800100)),expected)
+                self.assertFalse(m.commands)
+            for index in (1,0):
+                m.force_error = -7 if index == 0 else 0
+                self.assertEqual(m.run(0x1dd50, (1234,0,0x5a220000 | index<<8)), m.force_error & 0xffffffff)
+                self.assertEqual(m.commands.pop(), (1234, {"type":"updateViewArea", "params":{
+                    "uuid":"display-id", "viewAreaIndex":index, "animationDurationMillis":300,
+                    "adjacentViewAreas":[1-index]}}, 0, 0))
+                self.assertEqual(m.uc.reg_read(UC_ARM_REG_SP), m.top)
+            self.assertEqual(m.run(0x1dd50, (1234,0,0x5a800100)), 1)
+            fields,info = declare(1920, 1076)
+            self.assertNotIn("viewAreas",fields)
+            m.release(info)
+            fields,info = declare(1280)
+            self.assertNotIn("viewAreas",fields)
+            m.release(info)
+            self.assertEqual(m.run(0x1dd50, (1234,0,0x5a000100)), 0xfffffffe)
+            self.assertFalse(m.commands)
+            self.assertTrue(all(o[2] == 0 for o in m.objects.values()))
+            for cb,ctx in ((0,0),(0x101,0x5a000100),(0,0x5a000001)):
+                m.run(0x1dd50, (1234,cb,ctx), boundary=base+0x1dd74)
+
     def test_compressed_browser_close_keeps_focus_and_other_modes_keep_stock_path(self):
         manifest = json.loads((BUILD / "z-tesla.build/manifest.json").read_text())
         if not manifest.get("keep_video_focus"): self.skipTest("focus experiment only")
@@ -497,10 +715,10 @@ class NativeHEVCTests(unittest.TestCase):
                 for kind in range(16, 22):
                     nal = bytes([kind << 1, 1, 0xbb])
                     self.assertEqual(m.frame(packet(nal, length=length)), 0)
-                    self.assertEqual(m.sent[-1], (header + annex(nal), 1920, 1100, 0x123456789abcdef0))
+                    self.assertEqual(m.sent[-1], (header + annex(nal) + self.timestamp_sei(), 1920, 1100, 0x123456789abcdef0))
                 delta = bytes([2, 1, 0xcc])
                 self.assertEqual(m.frame(packet(delta, length=length)), 0)
-                self.assertEqual(m.sent[-1][0], annex(delta))
+                self.assertEqual(m.sent[-1][0], annex(delta) + self.timestamp_sei())
                 self.assertEqual(m.property("avcc", avcc(length)), 0)
                 idr = b"\x65\x88"
                 self.assertEqual(m.frame(packet(idr, length=length)), 0)
@@ -513,7 +731,7 @@ class NativeHEVCTests(unittest.TestCase):
         self.assertEqual(m.property("avcc", hvcc()), 0)
         nals = (b"\x26\x01\xaa", b"\x02\x01\xbb", b"\x4e\x01\xcc")
         self.assertEqual(m.frame(packet(*nals)), 0)
-        self.assertTrue(m.sent[-1][0].endswith(annex(*nals)))
+        self.assertTrue(m.sent[-1][0].endswith(annex(*nals) + self.timestamp_sei()))
         self.assertTrue(m.sent[-1][0].startswith(b"\0\0\0\1\x40\x01"))
 
     def test_boxed_format_descriptions(self):
@@ -644,7 +862,8 @@ class NativeHEVCTests(unittest.TestCase):
             self.assertEqual(m.uc.reg_read(UC_ARM_REG_SP), m.top)
             self.assertEqual(m.preserved(), [0x11110000 + i for i in range(4, 12)])
             values = m.objects[m.objects[response][1]["enabledFeatures"]][1]
-            self.assertEqual([m.string(x) for x in values], ["hevc"])
+            views = json.loads((BUILD / "libAirPlay.so.build/manifest.json").read_text()).get("view_areas")
+            self.assertEqual([m.string(x) for x in values], ["hevc","viewAreas"] if views else ["hevc"])
             m.release(response)
             self.assertTrue(all(o[2] == 0 for o in m.objects.values()))
 
@@ -800,7 +1019,7 @@ class NativeHEVCTests(unittest.TestCase):
         self.assertEqual(m.property("avcc", config), 0)
         self.assertEqual(m.frame(packet(b"\x26\x01\xaa")), 0)
         self.assertEqual(m.sent[-1][0], annex(b"\x40\x01\xaa", b"\x42\x01\xaa",
-                                             b"\x44\x01\xaa", b"\x26\x01\xaa"))
+                                             b"\x44\x01\xaa", b"\x26\x01\xaa") + self.timestamp_sei())
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg not installed")
     def test_real_hevc_packets_decode_identically_after_arm_conversion(self):

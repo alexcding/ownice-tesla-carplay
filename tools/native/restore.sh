@@ -107,7 +107,8 @@ sync
 
 if [ "$failed" = 0 ]; then
   rm -f "$ROOT/data/local/tmp/zq_hevc" "$ROOT/usr/z-loader/zjinnova/web/zq-codec.txt"
-  for checkpoint in request phone sender output; do
+  rm -f "$ROOT/usr/z-loader/zjinnova/web/zq-dpi.txt" "$ROOT/usr/z-loader/zjinnova/web/zq-dpi.txt.tmp"
+  for checkpoint in request phone sender output area; do
     rm -f "$ROOT/usr/z-loader/zjinnova/web/zq-video-$checkpoint.txt"
   done
   rm -f "$ZQ/active"
