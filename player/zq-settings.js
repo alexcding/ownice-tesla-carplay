@@ -48,16 +48,20 @@
   function save(s) {
     try {
       localStorage.setItem(KEY, JSON.stringify(s));
+      return true;
     } catch (e) {
-      // storage blocked: settings only last for this page load
+      return false;
     }
   }
 
   const settings = load();
   // The native receiver negotiates before the browser opens. Never let a
   // stale preference or temporary decoder refusal flip it back to AVC.
-  if (NATIVE_HEVC) settings.vmode = 2;
-  else if (![0, 1].includes(settings.vmode)) settings.vmode = 1;
+  if (NATIVE_HEVC) {
+    settings.vmode = 2;
+    settings.smooth = false; // HEVC automatically paces bursts, including old Smooth profiles.
+    settings.fps = 60; // Ignore 30 fps preferences from earlier players.
+  } else if (![0, 1].includes(settings.vmode)) settings.vmode = 1;
   delete settings.h264;
   if (DEV_PROXY) settings.debug = true;
 
@@ -132,8 +136,10 @@
   // WebSocket-like stand-in driven by {id: "ws"} notes from the worker.
   const sockets = new Map(); // id -> stand-in
   let nextSocket = 0;
+  let videoWorker = null;
 
   function videoSocket(url, worker, requestPicture) {
+    videoWorker = worker;
     if (worker && !worker.zqWake) {
       worker.zqWake = true;
       worker.addEventListener("message", onWorkerNote);
@@ -190,6 +196,7 @@
 
   // The bundle is terminating a worker: its sockets die with it.
   function workerGone(worker) {
+    if (worker === videoWorker) videoWorker = null;
     for (const [id, sock] of sockets) {
       if (sock.worker !== worker) continue;
       sock.readyState = 3;
@@ -229,13 +236,15 @@
   }
 
   function onPointerDown(e) {
+    const start = performance.now();
     const t = e.target;
     if (gesture || !touchSend || !e.isPrimary || e.button !== 0 ||
         !t.closest?.(".player-box") || t.closest("#zq-btn, #zq-panel, button, input, a")) return;
-    wake.down = performance.timeOrigin + performance.now();
+    wake.down = performance.timeOrigin + start;
+    wake.dispatchMs = Math.max(0, start - e.timeStamp);
     if (e.cancelable) e.preventDefault();
     const {x, y} = mapTouch(e.clientX, e.clientY);
-    gesture = {id: e.pointerId, x, y, raw: false, started: e.timeStamp};
+    gesture = {id: e.pointerId, x, y, raw: false, started: e.timeStamp, nextHint: e.timeStamp + 200};
     touchSend(x, y, true);
     // Keep releases outside the picture. Window listeners still work if the
     // pointer has already gone up by the time capture is requested.
@@ -249,6 +258,12 @@
     gesture.y = y;
     touchStats.sent++;
     touchSend(x, y, true);
+    // The phone gets every changed point immediately. Hint only during
+    // sustained movement, leaving taps and short page swipes alone.
+    if (NATIVE_HEVC && videoWorker && e.type !== "pointerup" && e.timeStamp >= gesture.nextHint) {
+      gesture.nextHint = e.timeStamp + 80;
+      videoWorker.postMessage({id:"Drag", generation:videoWorker.zqGeneration ?? 0});
+    }
   }
 
   function onPointerMove(e) {
@@ -290,10 +305,13 @@
         interruptedAt = null;
       }
     }
-    if (!d || d.id !== "wake" || !wake.down) return;
+    if (!d || d.id !== "wake" || !wake.down || e.currentTarget !== videoWorker ||
+        (d.generation ?? 0) !== (videoWorker?.zqGeneration ?? 0) || (d.sock && !sockets.has(d.sock))) return;
     const ms = d.t - wake.down;
-    wake.down = 0;
     if (ms < 0 || ms > WAKE_WINDOW) return;
+    wake.sampleDown = wake.down;
+    wake.drawMs = d.drawMs;
+    wake.down = 0;
     wake.last = ms;
     wake.samples.push(ms);
     if (wake.samples.length > 20) wake.samples.shift();
@@ -307,7 +325,6 @@
       window.addEventListener(type, onPointerEnd, true);
     }
     window.addEventListener("blur", release);
-    window.addEventListener("pagehide", release);
     document.addEventListener("visibilitychange", () => { if (document.hidden) release(); });
   } else {
     window.addEventListener("touchmove", countMove, {capture: true, passive: true});
@@ -351,6 +368,18 @@
   let sessionSize = null; // {w, h} remembered from the last UPDATE_INFO (any page)
   let boxSize = null; // what the box holds, as this page knows it: last INIT sent or UPDATE_INFO
   let lastWindow = null; // the window-based size at this page's last INIT
+  let reportedHeight = 0;
+  async function readDisplaySize() {
+    // Race the normal control handshake. Never wait for HTTP to send INIT,
+    // and never apply a late reply to a live session or deliberate restart.
+    try {
+      const response = await fetch("/zq-video-size.txt", {cache:"no-store", signal:AbortSignal.timeout(1000)});
+      if (!response.ok) return;
+      const line = await response.text();
+      if (boxSize || lastWindow || !/^00000780 (00000436|00000438) 0000003c\n$/.test(line)) return;
+      reportedHeight = parseInt(line.slice(9,17),16);
+    } catch {} // Older receiver or a cold start before display negotiation.
+  }
   try {
     const v = JSON.parse(localStorage.getItem(SESSION_KEY) || "null");
     if (v && v.w > 0 && v.h > 0) sessionSize = {w: v.w | 0, h: v.h | 0};
@@ -385,6 +414,27 @@
     try { sessionStorage.setItem(APPLY_KEY, reason); } catch (e) {}
   }
   const same = (a, b) => !!a && !!b && a.w === b.w && a.h === b.h;
+  // A reload can hit the 500 ms INIT fallback before the first session
+  // report. Changing 1078 back to 1080 then restarts a live phone. Only
+  // carry the recovery height across an immediate same-tab navigation.
+  const LIVE_HEIGHT_KEY = "zq.live1078";
+  window.addEventListener("pagehide", () => {
+    release();
+    if (!window.__zq?.pairedViews) return;
+    try {
+      if (ctrl.state === 4 && ctrl.phone === 5 && boxSize?.w === 1920 && boxSize.h === 1078 &&
+          same(boxSize, sessionSize)) sessionStorage.setItem(LIVE_HEIGHT_KEY, String(Date.now()));
+      else sessionStorage.removeItem(LIVE_HEIGHT_KEY);
+    } catch {} // storage disabled
+  });
+  function hasLiveRecoverySize() {
+    if (boxSize) return boxSize.w === 1920 && boxSize.h === 1078;
+    if (sessionSize?.w !== 1920 || sessionSize.h !== 1078) return false;
+    try {
+      const age = Date.now() - Number(sessionStorage.getItem(LIVE_HEIGHT_KEY));
+      return age >= 0 && age < 10000;
+    } catch { return false; }
+  }
   // Ignore small toolbar and alignment changes. A real change requires
   // the iPhone to lay out a new screen, which can restart CarPlay.
   function differentLayout(a, b) {
@@ -434,6 +484,12 @@
       // Any size other than the box's makes it restart the session: the
       // window's own size, or 2 px shorter when that is what it holds.
       out = same(held, win) || !held ? {w, h: h - 2} : win;
+    } else if (reason === "load" && !lastWindow && !boxSize && reportedHeight && hevc &&
+               (ctrl.state === null || [2,3,4].includes(ctrl.state))) {
+      out = {w:1920, h:reportedHeight};
+    } else if (reason === "load" && !lastWindow && ctrl.state === null &&
+               hevc && window.__zq.pairedViews && hasLiveRecoverySize()) {
+      out = {w:1920, h:1078};
     } else if ((reason === "resize" && (!same(lastWindow, win) || (hevc && differentLayout(held, win)))) ||
                (hevc && !lastWindow && differentLayout(held, win))) {
       out = win;
@@ -526,6 +582,7 @@
     kicks: 0,
     pictureRequests: 0,
   };
+  if (window.__zq.pairedViews) readDisplaySize();
 
   // No-video recovery. After the phone has run a session with no player
   // connected for a while (browser closed, adapter booted before the page
@@ -787,6 +844,7 @@
   }
 
   function buildUI() {
+    const dpiPanel = null; // replaced by the paired view-area build
     const style = document.createElement("style");
     style.textContent = CSS;
     document.head.appendChild(style);
@@ -831,20 +889,30 @@
     }
     function render() {
       panel.replaceChildren(
-        ...group("Resolution", "res", RESOLUTIONS, draft, render),
-        ...group("Frame rate", "fps", [[30, "30"], [60, "60"]], draft, render),
+        ...(dpiPanel ? [dpiPanel.root] : group("Resolution", "res", RESOLUTIONS, draft, render)),
+        ...(NATIVE_HEVC ? [] : group("Frame rate", "fps", [[30, "30"], [60, "60"]], draft, render)),
         ...(NATIVE_HEVC ? [] : group("Video", "vmode", [[1, "H.264 (HD)"], [0, "JPEG (compatible)"]], draft, render)),
-        ...group("Playback", "smooth", [[false, "Low latency"], [true, "Smooth"]], draft, render),
+        ...(NATIVE_HEVC ? [] : group("Playback", "smooth", [[false, "Low latency"], [true, "Smooth"]], draft, render)),
         ...group("Video socket", "sock", [["worker", "Worker (fast)"], ["page", "Page (stock)"]], draft, render),
         // The dev proxy forces the overlay on, so the switch would do nothing there.
         ...(DEV_PROXY ? [] : group("Debug overlay", "debug", [[false, "Off"], [true, "On"]], draft, render)),
       );
       const apply = document.createElement("button");
       apply.className = "apply";
-      apply.textContent = "Apply & reload";
-      apply.onclick = () => {
+      apply.textContent = dpiPanel ? "Save all & reload" : "Apply & reload";
+      apply.onclick = async () => {
+        if (apply.disabled) return;
+        if (dpiPanel) {
+          btn.disabled = apply.disabled = panel.inert = true;
+          const confirmed = await dpiPanel.save();
+          btn.disabled = apply.disabled = panel.inert = false;
+          if (!confirmed) return;
+        }
+        if (!save(draft)) {
+          codecHelp.textContent = "Couldn’t save browser settings. Allow site storage and try again.";
+          return;
+        }
         if (draft.res !== settings.res || draft.fps !== settings.fps) applyReason("resize");
-        save(draft);
         location.reload();
       };
       const info = document.createElement("div");
@@ -852,7 +920,7 @@
       const codecHelp = document.createElement("div");
       codecHelp.className = "info";
       codecHelp.textContent = NATIVE_HEVC
-        ? "This player always requests HEVC. The stream below shows the codec received from the phone."
+        ? "This player always requests HEVC at 60 fps. The phone controls the actual frame rate."
         : "HEVC selection requires the native codec-switch package. Stream stats show the codec currently received.";
       panel.append(codecHelp, apply, info);
       updateInfo();
@@ -925,6 +993,7 @@
       }
       panel.classList.toggle("open", open);
       if (open) {
+        dpiPanel?.refresh();
         refreshWifi(updateInfo);
         refreshCodecStatus();
         refreshDecoderPaths();

@@ -256,7 +256,7 @@ console.log("Compressed cleanup retains focus; JPEG and explicit focus controls 
       me:{TOUCH_INPUT:8}, He: m => sent.push([m.touch_x,m.touch_y,m.is_touch_down]),
       t:[], e:{handleMouseEvt: () => sent.push("mouse")},
     });
-    vm.runInContext(settings, ctx);
+    vm.runInContext(settings.replace("const NATIVE_HEVC = false;", "const NATIVE_HEVC = true;"), ctx);
     ctx.__zq = window.__zq;
     ctx.__zq.streamFrame(640,360);
     const handlers = vm.runInContext(ka + ";" + au + ";__zq.touchSender(ka,au);({" + bindings + "})", ctx);
@@ -294,11 +294,32 @@ console.log("Compressed cleanup retains focus; JPEG and explicit focus controls 
     assert.deepEqual(sent, [[22,340,1]]);
     fire("pointermove", {clientX:21.1}); // same phone pixel
     const move = support === "raw" ? "pointerrawupdate" : "pointermove";
+    const hints = [];
+    let onNote;
+    const worker = {zqGeneration:3,addEventListener(_,fn){onNote=fn;},postMessage(m){
+      if (m.id === "Drag") hints.push([sent.length,m.generation]);
+    }};
+    ctx.__zq.videoSocket("wss://box:5002/",worker);
+    const wake=ctx.__zq.wake;
+    const report=(t,generation)=>onNote({currentTarget:worker,data:{id:"wake",t,generation,sock:1,drawMs:4}});
+    assert.equal(wake.dispatchMs,1);
+    report(101,3); // packet predates this touch
+    report(120,2); // old renderer
+    assert.equal(wake.down,102);
+    report(190,3);
+    assert.deepEqual([wake.sampleDown,wake.last,wake.drawMs],[102,88,4]);
     fire(move, {clientX:32});
     if (support === "raw") fire("pointermove", {clientX:28}); // stale duplicate
     fire("pointerup", {clientX:52});
     fire("lostpointercapture");
     assert.deepEqual(sent.splice(0), [[22,340,1],[44,340,1],[84,340,1],[84,340,0]]);
+    assert.deepEqual(hints,[]);
+    fire("pointerdown");
+    for (const [i,t] of [199,201,225,281].entries()) fire(move,{clientX:32+i,timeStamp:t});
+    fire("pointerup",{clientX:49,timeStamp:500});
+    assert.deepEqual(hints,[[3,3],[5,3]]);
+    assert.equal(sent.splice(0).length,7);
+    ctx.__zq.workerGone(worker);
     for (const type of ["pointercancel","lostpointercapture","blur","pagehide","visibilitychange"]) {
       fire("pointerdown");
       fire("pointermove", {clientX:50}); // raw advertised but absent for this gesture

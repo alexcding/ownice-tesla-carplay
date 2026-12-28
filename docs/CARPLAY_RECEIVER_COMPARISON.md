@@ -188,3 +188,223 @@ the stream at least 5 s before requesting a session restart.
   the intended view before UPDATE_INFO. The delayed-info fixture withheld
   both that message and video until the request, then sent video at 1.100 s
   without a phone restart. Real silent-session recovery remains unverified.
+
+### Reload before the first session report
+
+During a Mac Chrome missed-frame test on the paired oc28 adapter, the
+player sent a 1920×1080 INIT before the adapter reported 1920×1078.
+The first STARTED report arrived at 1.024 s and END at 1.406 s. Video
+returned at 16.344 s and the first draw at 16.356 s. The observed restart
+preceded the first picture retry. This run included a local video filter.
+It does not establish the cause of every silent session.
+
+For a same-tab reload, the paired player now remembers an active 1078-line
+CarPlay session for ten seconds after pagehide. The 500 ms fallback can
+reuse that height while waiting for the first state report. A fresh size
+report takes precedence. A known cold start still requests 1080 lines.
+With storage unavailable the player can only use information on the new page.
+
+In the local Chrome `--slow-state` fixture, 75b7267 sent 1078 then 1080.
+The change kept both INITs at 1078 with the same one-second report delay.
+The test checks the requests sent to a simulated receiver. Avoiding the
+15-second reconnect on a real 1078-line session still needs confirmation.
+
+### Wi-Fi frame spacing during home screen swipes
+
+On BOX_1189B with oc28+21d3c70a3bc7, Mac Chrome ran the local source
+preview over 5 GHz 802.11n on channel 44, 40 MHz. The Mac reported
+150 Mbit/s transmit rate and −63 dBm signal. This rate describes the
+Mac transmitting to the adapter. It does not measure capacity in the
+video direction or on the phone link.
+
+- A live 1080p sample of 360 intervals measured 58.5 fps at input and
+  58.6 fps at draw. Input p95 was 37.5 ms with 25 intervals above
+  33.34 ms. Draw p95 was 29.0 ms with eight such intervals.
+- During 45 one-second intervals with at least 10 Mbit/s received on
+  TCP port 5002, median incoming throughput was 17.23 Mbit/s and peak
+  was 18.97 Mbit/s. Mac nettop showed no duplicate or out-of-order bytes
+  on that connection. The Mac received all 320 small ping replies.
+  The 177 probes during those busy intervals had a median round trip of
+  4.14 ms and p95 of 9.14 ms. These probes cannot exclude brief wireless
+  retries, delayed writes on the adapter or stalls on the phone link.
+- In three earlier 30.6 s scripted trials with a swipe every 450 ms,
+  270 of 353 input intervals between 33.34 and 100 ms began 50–100 or
+  250–300 ms after a scheduled press. A frame followed within 12 ms
+  in 122 of the 140 later cases and only seven of the 130 earlier cases.
+  The repeatable timing suggests some gaps depend on animation or input.
+  One separate 1.91 s pause coincided with very little traffic in either
+  direction and zero queued video bytes at the sampled instants.
+
+The +21d3c70a3bc7 build lacks frame timing. A diagnostic receiver can send
+the per-picture callback time so the browser can compare the same gap
+at both ends. Run `node tools/test_hevc_pacing.mjs` for the synthetic
+check. This comparison cannot distinguish the phone encoder from the
+inbound radio link. No radio setting or driver change was made.
+
+## Phone-first video and paired layouts on oc28
+
+On BOX_1189B the adapter previously started CarPlay with video released
+when no browser was connected. In the pinned stock ARM binary, the STARTED
+handler reads the cached video focus at `0x2fee6` and calls
+`libzlink_video_focus(1)` at `0x2ff1c` when the video socket is absent.
+The optional `--prewarm-carplay` hooks request video on a 3 → 4 transition
+for wireless CarPlay in mode 2 with no control or video client. They keep
+the cached focus for the next viewer and suppress the redundant release.
+They leave both connection flags and explicit browser commands intact.
+Starting the encoder before a viewer arrives may cost phone battery and
+airtime. This experiment does not establish why the older session went silent.
+
+USB reboot trials used the full two-layout HEVC build with ARM ChaCha20
+and Poly1305, `--wifi-boot-ht40 --wifi-fast-boot --fast-carplay --frame-timing`.
+Only the last three trials added `--prewarm-carplay`. The first column of
+times includes shutdown and USB polling. The second starts at a later
+Mac Chrome preview load over Wi-Fi. Do not add the two columns.
+
+| Build | Phone callback after reboot request | First picture after opening Chrome |
+|---|---:|---:|
+| +3162ae24e866 | None observed by 37 s | 21.125 s including a 14.834 s reconnect |
+| +7386cdb49f45, after a 1078-line recovery | 29.296 s | STARTED took 26.812 s, exact picture time unavailable |
+| +7386cdb49f45, after a 1080-line session | 28.174 s | 616 ms |
+| +c7d7b7372975 | 25.542 s | 5.508 s, then 351 ms on reload |
+
+The first +7386cdb49f45 run included a clean z-link stop and exit 141.
+The reason for that exit remains unknown. With +c7d7b7372975 the radio
+reported AP enablement at 3.91 s uptime on channel 44 at 40 MHz. The first
+1920×1080/60 report appeared 23.135 s after the reboot request. Chrome
+reported STARTED 4.325 s after page load, then video at 5.489 s and draw at
+5.501 s. A later reload saw STARTED at 303 ms, video at 338 ms and draw
+at 346 ms. Fullscreen took 1034 ms and 367 ms in two trials. The side
+canvas returned to 1168×1080 in 1369 ms.
+
+The paired receiver now publishes the full CarPlay display width, height
+and max FPS as three hex words in `/zq-video-size.txt`. The launcher clears
+the file on startup. A read during page load can correct another browser's
+older 1078 or 1080 height before INIT. A live UPDATE_INFO wins. A late,
+missing or malformed report leaves the fallback behavior unchanged.
+The local `--other-browser` fixture sent a single 1078-line INIT with a
+1080-line preference. A cross-browser recovery on Tesla remains unverified.
+
+### Intervals and input
+
+During two expansions on +3162ae24e866 the receiver measured 49.2 and
+50.9 fps and Chrome drew 49.2 and 50.5 fps. Seven of eight input intervals
+over 33.34 ms were already long at the receiver. On +c7d7b7372975 a
+65-interval side transition had five such gaps, all present at the receiver.
+Chrome drew 48.7 fps against 49.1 at the receiver. A separate 14-interval
+burst had two long gaps appearing only downstream. Neither phone generation,
+inbound radio delay nor receiver processing can be isolated by these counts.
+The preview's nine idle touch samples averaged 134 ms to the next frame.
+This excludes decode and display. The single-contact player still ignores
+secondary pointers. The owner confirmed native night mode works.
+
+The adapter reported +c7d7b7372975 after reboot. Four served player files
+matched the archive. The ARM suite passed 38 tests, the installer suite
+passed 21 and the crypto release suite passed five. To remove prewarming,
+reinstall the archived full +3162ae24e866 over USB and reboot. This also
+restores the previous settings panel and removes the display report reader.
+
+### Automatic HEVC pacing after +c7d7b7372975 (source only)
+
+The native HEVC player ignores old Smooth preferences. It spaces early
+pictures toward 60 Hz, holds at most two decoded pictures and budgets
+24 ms from arrival including decode. Three regular input intervals start
+draining the delay by 1 ms per frame. The first picture after idle draws
+immediately. A decoder backlog also bypasses the wait. A busy browser
+can wake a timer late. Reference frames still go through the decoder.
+
+Replaying 5,152 arrivals from three BOX_1189B swipe trials in the virtual
+worker clock reduced draw gaps over 33.34 ms from 143 to 68. Mean hold
+increased from 6.0 to 11.4 ms. Both runs drew all 5,152 pictures. This
+model assumes immediate decode and on-time timers.
+
+In headless Mac Chrome, `tools/test_view_areas.cjs --burst` sent three
+1080p HEVC pictures every 50 ms on loopback. The +c7d7b7372975 default
+and two source runs averaged 60 fps over their last 360 intervals. The
+installed code had 120 long draw intervals. Both source runs had zero.
+These are canvas submissions. Serving the previous player restores its
+former pacing and picker without changing native components.
+
+The source preview then connected to the paired iPhone through BOX_1189B
+over Wi-Fi, with +c7d7b7372975 still installed. Mac Chrome showed the
+first picture 565 ms after a warm reload and expanded from 1168×1078 to
+1920×1078 in 356 ms. No black runs or resyncs were reported. A 180-interval
+home-screen animation measured 58.8 fps at all three stages, with two
+input gaps above 33.34 ms and none at draw. A separate 360-interval
+sample measured 57.1 fps at receiver and input, 57.3 at draw. Of 14 long
+input gaps, 12 were already long at the receiver. Six long gaps remained
+at draw. The receiver timestamp cannot separate iPhone generation,
+inbound radio or native processing. Tesla presentation remains unverified.
+
+### Sustained drag timing (source only)
+
+Chrome dispatched the sampled taps to the control socket within 0.2 ms.
+Several first-frame samples after idle took 99 to 180 ms. A later sample
+showed 371 ms.
+Those frames can be unrelated to a tap and exclude decode and display.
+The worker draws the first frame after idle immediately.
+
+During native HEVC drags, a changed coordinate after 200 ms also sends
+a local worker hint at most once every 80 ms. For 160 ms the worker can
+reduce the delay on arrivals at least 12 ms apart, with a 12 ms minimum
+step when shortening a deadline. The usual 24 ms arrival budget still
+applies. The control socket write happens first.
+
+Replaying the same 5,152 timestamps with continuous drag hints after
+200 ms reduced mean hold from 11.4 to 8.3 ms. Gaps over 33.34 ms rose
+from 68 to 87. This models a held gesture, not actual finger-to-screen
+latency. The headless Chrome burst test with timing enabled verified
+one hint during a 220 ms drag and none during six short gestures. All
+seven wire-level gesture sequences retained their coordinates and release.
+The live Chrome preview loaded the new worker against +c7d7b7372975.
+Its 1078-line session was silent on reload. The existing recovery switched
+to 1080 lines after six seconds and the first picture appeared at 20.964 s.
+No drag had occurred before recovery. This run verifies playback only.
+
+### Input timing and steady frame delivery (source only)
+
+After 12 intervals within 4 ms of 60 Hz, the worker drains an early
+picture buffer at up to 3 ms per frame. This addresses a sequence that
+kept its original burst delay when arrival jitter repeatedly exceeded
+2 ms. In virtual time, three initial pictures at 0, 1 and 2 ms followed
+by 60 pictures with alternating 3 ms jitter reduced mean hold from
+22.1 to 5.7 ms. The 95th percentile draw gap increased from 16.7 to
+19.7 ms. Two recorded Wi-Fi replays with sustained drag hints saw
+less than 0.01 ms difference in mean hold and unchanged long-gap counts.
+
+The Mac Chrome source preview used the same paired iPhone and BOX_1189B
+on +c7d7b7372975 at 1920×1080 for both paths. Eight automated home-page
+dot presses per path measured the first drawn frame arriving after a
+quiet period. It may be unrelated to the press. On Wi-Fi, event dispatch
+delay was 0.6–8.4 ms, handler through WebSocket send took 0–0.1 ms and
+the socket had zero queued bytes at each press. Median release-send to
+arrival was 54 ms and arrival to canvas submission was 2.7 ms. Median
+release-send to submission was about 57 ms on Wi-Fi and 52 ms on USB.
+This excludes physical display refresh. The phone remained wireless.
+
+Each motion trial alternated between two page dots 20 times. The final
+360-interval windows include the end of the animation.
+
+| Mac path | Receiver fps | Draw fps | Input gaps over 33 ms | Long draw gaps | Transit change |
+|---|---:|---:|---:|---:|---:|
+| Wi-Fi | 57.7 | 57.6 | 24 | 24 | +14 ms |
+| USB preview | 58.9 | 51.6 | 7 | 6 | +842 ms |
+| Wi-Fi repeat | 59.1 | 59.1 | 7 | 2 | −1 ms |
+
+The USB path includes a local TLS bridge and ADB forwarding. It built
+up delay during sustained motion. The first Wi-Fi run had 23 input gaps
+appearing only downstream, versus three on repeat. Separate Wi-Fi ping
+samples had a median of 3.56 ms and a maximum of 80.15 ms with 100/100
+replies. These observations do not identify a specific network fault or
+establish how a Tesla browser will perform. No adapter update was used.
+
+### Shared receiver dependencies
+
+The ARM guest booted with +c7d7b7372975. At two and ten seconds, the
+`z-link` process mapped `libAirPlay.so`, `libhicar.so`, `libzjcarlife.so`
+and `libzlink-main.so`. The last library directly requires all three
+protocol libraries through ELF `DT_NEEDED` and contains Android Auto
+callbacks. Deleting HiCar would put CarPlay startup at risk. No separate
+Android Auto or HiCar service was identified in the T3 launch scripts.
+The guest lacks a paired phone and the device sampler reports aggregate
+process CPU. Neither measurement attributes CPU time to a particular
+protocol inside the receiver.

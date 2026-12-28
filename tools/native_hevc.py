@@ -150,7 +150,8 @@ def getter(name, symbol, dereference=False):
 """
 
 
-def payload(elf, name, directory, diagnostics=False, keep_video_focus=False, view_areas=False, frame_timing=False):
+def payload(elf, name, directory, diagnostics=False, keep_video_focus=False, view_areas=False, frame_timing=False,
+            prewarm_carplay=False):
     base = align(max(p[2] + p[5] for p in elf.ph if p[0] == 1))
     asm = ".syntax unified\n.thumb\n.text\n"
     cfiles, patches = [], []
@@ -414,6 +415,55 @@ zq_area_dispatch:
         patches.append((0x22938, bytes.fromhex("dab23b68"), "zq_area_dispatch"))
         required.append("libzlink_key_event")
         absolute.update(area_done=0x22989, area_stock=0x2293d)
+    if prewarm_carplay and name == "z-tesla":
+        # Wireless CarPlay STARTING -> STARTED before a browser connects.
+        # Request video as on a normal viewer attach. The stock STARTED
+        # handler then forces a second release if there is no video socket.
+        # Suppress that duplicate only while our headless focus is active.
+        # Leave the socket flags, session notifications and user commands alone.
+        asm += """
+.thumb_func
+zq_headless_hevc:
+    ldr r2, [r7, #8]
+    cmp r2, #5
+    bne 1f
+    ldr r2, [r3, #0x44]
+    cmp r2, #2
+    bne 1f
+    ldr r2, [r3, #0x5c]
+    cmp r2, #0
+    bne 1f
+    ldr r2, [r3, #0x6c]
+    cmp r2, #0
+1:  bx lr
+.global zq_start_focus
+.thumb_func
+zq_start_focus:
+    bl zq_headless_hevc
+    bne 1f
+    ldr r2, [r3, #0xc]
+    cmp r2, #3
+    bne 1f
+    movs r2, #0
+    strb.w r2, [r3, #0x48]
+1:  ldrb.w r3, [r3, #0x48]
+    b.w start_focus_resume
+.global zq_no_viewer_focus
+.thumb_func
+zq_no_viewer_focus:
+    ldr r3, [r7, #0x14]
+    bl zq_headless_hevc
+    bne 1f
+    ldrb.w r2, [r3, #0x48]
+    cmp r2, #0
+    beq 2f
+1:  bl libzlink_video_focus
+2:  b.w no_viewer_resume
+"""
+        patches += [(0x2fee6, bytes.fromhex("93f84830"), "zq_start_focus"),
+                    (0x2ff1c, bytes.fromhex("eaf700ee"), "zq_no_viewer_focus")]
+        required.append("libzlink_video_focus")
+        absolute.update(start_focus_resume=0x2feeb, no_viewer_resume=0x2ff21)
     if view_areas and name == "libzlink-main.so":
         # The stock input dispatcher calls this handler for CarPlay only.
         cfiles.append("view_control.c")
@@ -546,7 +596,8 @@ zq_area_event:
     return base, linked.section(".zqhevc"), patches, symbols
 
 
-def patch_native(name, original, directory, diagnostics=False, keep_video_focus=False, view_areas=False, frame_timing=False):
+def patch_native(name, original, directory, diagnostics=False, keep_video_focus=False, view_areas=False, frame_timing=False,
+                 prewarm_carplay=False):
     if name not in PINNED or hashlib.sha256(original).hexdigest() != PINNED[name]:
         raise ValueError(f"{name}: stock SHA-256 mismatch; refusing patch")
     elf = ELF(original)
@@ -554,7 +605,10 @@ def patch_native(name, original, directory, diagnostics=False, keep_video_focus=
         raise ValueError("view areas require diagnostics and retained focus")
     if frame_timing and not diagnostics:
         raise ValueError("frame timing requires diagnostics")
-    base, code, patches, symbols = payload(elf, name, directory, diagnostics, keep_video_focus, view_areas, frame_timing)
+    if prewarm_carplay and not view_areas:
+        raise ValueError("CarPlay prewarm requires the paired player")
+    base, code, patches, symbols = payload(elf, name, directory, diagnostics, keep_video_focus, view_areas,
+                                          frame_timing, prewarm_carplay)
     result = bytearray(original)
     if view_areas and name == "libAirPlay.so":
         # One zero-initialized capability word per receiver process, after
@@ -616,6 +670,8 @@ def patch_native(name, original, directory, diagnostics=False, keep_video_focus=
               "payload_address": hex(base), "payload_bytes": len(code), "patches": changes}
     if view_areas and name == "z-tesla":
         report["boot_fps"] = {"old": 30, "new": 60, "addresses": list(map(hex, sites))}
+        if prewarm_carplay:
+            report["prewarm_carplay"] = True
     if diagnostics:
         report["diagnostics"] = True
     if frame_timing and name == "libScreenStream.so":
@@ -635,6 +691,7 @@ def main():
     p.add_argument("--out-dir", required=True, type=Path)
     p.add_argument("--diagnostics", action="store_true")
     p.add_argument("--frame-timing", action="store_true")
+    p.add_argument("--prewarm-carplay", action="store_true")
     p.add_argument("--keep-video-focus", action="store_true")
     p.add_argument("--view-areas", action="store_true",
                    help="test the paired view-area hooks with diagnostics and retained focus")
@@ -644,7 +701,7 @@ def main():
     for name in PINNED:
         data, report = patch_native(name, (args.input_dir / name).read_bytes(),
                                     args.out_dir / (name + ".build"), args.diagnostics,
-                                    args.keep_video_focus, args.view_areas, args.frame_timing)
+                                    args.keep_video_focus, args.view_areas, args.frame_timing, args.prewarm_carplay)
         (args.out_dir / name).write_bytes(data)
         reports.append(report)
     print(json.dumps(reports, indent=2))

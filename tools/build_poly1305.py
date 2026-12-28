@@ -12,6 +12,12 @@ from build_crypto_neon import digest, require, SOURCES
 # executable, including all original call sites, is covered by this check.
 INPUT_SHA = 'a97b58e02d2f3158272255c5531692fc1dc83f98cd917b026fbd999455e679c1'
 OUTPUT_SHA = '15ded63b38f50c6dce4cd8803ebb2bffa04772eec6f683a5729cfa5e38a27009'
+PINNED_OUTPUTS = {
+    INPUT_SHA: OUTPUT_SHA,
+    # Same ARM code and entry sites with the opt-in CarPlay startup focus policy.
+    '61089b6a599b48acc2da094dd0cb71a36d9840a5a91547eb648b7093420683c7':
+        '0cf3f2b62d2574468f8ccaf68618d2298010f1ac96c0def4640dbf1e3ab98129',
+}
 CODE_SHA = '423345ae4ad90cf3d17f36d647edc66fa322a9bb08562061961590ec4aaddc2c'
 ADDRESS = 0x2a1e00
 EXTRA_SOURCES = {
@@ -95,7 +101,9 @@ void OPENSSL_cleanse(void *buf, size_t n) {
 
 
 def patch_binary(neon, code, entries):
-    require(digest(neon) == INPUT_SHA, 'unsupported Poly1305 input')
+    input_sha = digest(neon)
+    require(input_sha in PINNED_OUTPUTS, 'unsupported Poly1305 input')
+    output_sha = PINNED_OUTPUTS[input_sha]
     require(digest(code) == CODE_SHA, 'Poly1305 payload mismatch')
     elf = ELFFile(io.BytesIO(neon))
     last = elf.num_segments()-1
@@ -112,7 +120,7 @@ def patch_binary(neon, code, entries):
         require(digest(neon[off:off+length]) == expected, name+' original code changed')
         output[off:off+8] = bytes.fromhex('dff800f0') + struct.pack('<I', entries[name])
     output.extend(code)
-    require(digest(output) == OUTPUT_SHA, 'unreviewed receiver: '+digest(output))
-    return bytes(output), dict(input_sha256=INPUT_SHA, patched_sha256=OUTPUT_SHA,
+    require(digest(output) == output_sha, 'unreviewed receiver: '+digest(output))
+    return bytes(output), dict(input_sha256=input_sha, patched_sha256=output_sha,
                                upstream_sources_sha256=EXTRA_SOURCES, payload_sha256=CODE_SHA,
                                address=ADDRESS, entries=entries, deployment_validated=False)

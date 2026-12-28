@@ -18,7 +18,7 @@ function settings(saved, native) {
 }
 for (const native of [false, true]) {
   for (const [saved, mode] of [
-    [{}, native ? 2 : 1], [{fps: 30}, native ? 2 : 1], [{h264: true}, 1], [{h264: false}, 0],
+    [{}, native ? 2 : 1], [{fps: 30, smooth:true}, native ? 2 : 1], [{h264: true}, 1], [{h264: false}, 0],
     [{vmode: 0, h264: true}, 0], [{vmode: 1, h264: false}, 1],
     [{vmode: 2}, native ? 2 : 1], [{vmode: "2"}, 1],
     [{vmode: -1}, 1], [{vmode: 3}, 1], [{vmode: null}, 1],
@@ -26,6 +26,8 @@ for (const native of [false, true]) {
   ]) {
     const result = settings(saved, native);
     assert.equal(result.mode, native ? 2 : mode, JSON.stringify({saved, native}));
+    if (saved?.fps === 30) assert.equal(result.fps, native ? 60 : 30);
+    if (saved?.smooth) assert.equal(result.smooth,!native);
     assert.equal(result.h264, native || mode > 0);
   }
 }
@@ -85,11 +87,19 @@ for (const native of [false, true]) {
   assert.equal(panel.querySelector(".stream-info").children.join("").includes("Codec change failed"), native);
   assert.ok(panel.children.some(el => el.textContent?.includes(native ? "always requests HEVC" : "requires the native")));
   const allButtons = () => panel.children.flatMap(el => el.children || []);
+  assert.equal(allButtons().some(el => el.textContent === "30"), !native);
+  for (const label of ["Low latency","Smooth"]) {
+    assert.equal(allButtons().some(el => el.textContent === label), !native);
+  }
   assert.ok(!allButtons().some(el => ["Raw (fast)", "Stock"].includes(el.textContent)));
   if (native) {
     assert.ok(!allButtons().some(el => /H.264|JPEG|HEVC/.test(el.textContent)));
     panel.querySelector(".apply").onclick();
     assert.equal(saved.vmode,2);
+    assert.equal(saved.fps,60);
+    context.localStorage.setItem = () => { throw Error("storage blocked"); };
+    await panel.querySelector(".apply").onclick();
+    assert.ok(panel.children.some(el => el.textContent?.includes("Allow site storage")));
   } else for (const [label, mode] of [["H.264 (HD)", 1], ["JPEG (compatible)", 0]]) {
     allButtons().find(el => el.textContent === label).onclick();
     panel.querySelector(".apply").onclick();
@@ -147,7 +157,7 @@ console.log("Old URLs, transient refusals and blocked storage never switch the n
 // __zq.initSize for the INIT size it will send.
 const WIN = {w: 1328, h: 658};
 const plain = v => JSON.parse(JSON.stringify(v));  // sandbox objects compare by value
-async function recoveryPage(vmode, store = {}, player = source) {
+async function recoveryPage(vmode, store = {}, player = source, sizeReport) {
   const intervals = [], resizes = [], listeners = {};
   let now = 0, ctrlSocket = null;
   class FakeSocket { constructor(url) { this.url = url; this.listeners = []; if (/:9002/.test(url)) ctrlSocket = this; }
@@ -157,6 +167,7 @@ async function recoveryPage(vmode, store = {}, player = source) {
     dispatchEvent(e) { resizes.push(plain(window.__zq.initSize(WIN.w, WIN.h))); }};
   const context = vm.createContext({
     window, URL, Event: class { constructor(type) { this.type = type; } }, setTimeout, clearTimeout,
+    AbortSignal, fetch: async url => ({ok: url === "/zq-video-size.txt" && !!sizeReport, text: async () => sizeReport}),
     location: {href: "https://box/player.html"}, navigator: {maxTouchPoints: 0},
     performance: {now: () => now}, document: {body: null, addEventListener() {}},
     localStorage: {getItem: key => key === "zq.session" ? store.session ?? null : JSON.stringify({vmode}),
@@ -194,10 +205,52 @@ print(apply(sys.stdin.read(), VIEW_SETTINGS_PATCHES))
   const page = await recoveryPage(2, {}, paired);
   page.session(4);
   const open = p => plain(p.window.__zq.initSize(WIN.w, WIN.h));
+  for (const [report,saved,expected] of [
+    ["00000780 00000436 0000003c\n",1080,1078],
+    ["00000780 00000438 0000003c\n",1078,1080],
+    ["00000490 00000436 0000003c\n",1080,1080],
+    ["00000780 00000436 0000001e\n",1080,1080],
+    ["00000780 00000436",1080,1080],
+  ]) {
+    const cached = {session:JSON.stringify({w:1920,h:saved})};
+    const other = await recoveryPage(2,cached,paired,report);
+    await new Promise(resolve => setImmediate(resolve));
+    other.session(4);
+    assert.deepEqual(open(other),{w:1920,h:expected});
+    other.tick(5000);
+    assert.deepEqual(other.resizes,[{w:1920,h:expected===1078?1080:1078}]);
+  }
+  const live = await recoveryPage(2,{},paired,"00000780 00000436 0000003c\n");
+  live.session(4);
+  live.updateInfo(1920,1080);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(open(live),{w:1920,h:1080});
   assert.deepEqual(open(page), {w:1920,h:1080});
   page.tick(5000);
   assert.deepEqual(page.resizes, [{w:1920,h:1078}]);
   page.updateInfo(1920,1078);
+  // The control socket can take longer than the 500 ms INIT fallback
+  // to report STARTED. Preserve a live same-tab handoff only.
+  const leave = () => page.listeners.pagehide?.forEach(fn=>fn());
+  leave();
+  const recent = {...page.store};
+  const slow = await recoveryPage(2, {...recent}, paired);
+  assert.deepEqual(open(slow), {w:1920,h:1078});
+  slow.session(4);
+  assert.deepEqual(open(slow), {w:1920,h:1078});
+  for (const state of [0,3,6,8]) {
+    const cold = await recoveryPage(2, {...recent}, paired);
+    cold.session(state);
+    assert.deepEqual(open(cold), {w:1920,h:1080});
+  }
+  const stale = await recoveryPage(2, {...recent,"zq.live1078":"1"}, paired);
+  assert.deepEqual(open(stale), {w:1920,h:1080});
+  const newer = await recoveryPage(2, {...recent}, paired);
+  newer.updateInfo(1920,1080);
+  assert.deepEqual(open(newer), {w:1920,h:1080});
+  const known = await recoveryPage(2, {}, paired);
+  known.updateInfo(1920,1078);
+  assert.deepEqual(open(known), {w:1920,h:1078});
   const reload = await recoveryPage(2, page.store, paired);
   reload.session(4);
   assert.deepEqual(open(reload), {w:1920,h:1078});

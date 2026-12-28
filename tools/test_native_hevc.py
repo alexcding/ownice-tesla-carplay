@@ -191,6 +191,8 @@ class Machine:
             return self.force_error
         if name == "stock_video_focus":
             self.focus_changes.append((a[0], a[1])); return 0
+        if name == "libzlink_video_focus":
+            self.focus_changes.append(a[0]); return 0
         if name == "puts": return 0
         if name == "stock_cp_resource_mode":
             self.focus_changes.append(a[0]); return 0
@@ -202,7 +204,8 @@ class Machine:
         if name == "fopen":
             path, mode = self.cstring(a[0]), self.cstring(a[1])
             self.file_calls.append((name, path, mode))
-            assert path in (FLAG, CODEC_STATUS, DPI_FILE, DPI_FILE+".tmp", DIAG_ROOT+"area.txt", *DIAG_FILES.values()) and mode in ("r", "w")
+            assert path in (FLAG, CODEC_STATUS, DPI_FILE, DPI_FILE+".tmp", DIAG_ROOT+"area.txt",
+                            DIAG_ROOT+"size.txt", *DIAG_FILES.values()) and mode in ("r", "w")
             if self.fail_open or (mode == "r" and path not in self.files): return 0
             if mode == "w": self.files[path] = b""
             handle = self.allocate(bytes(16)); self.handles[handle] = path
@@ -412,6 +415,34 @@ class NativeHEVCTests(unittest.TestCase):
                     for off, value in enumerate((width, height, expected, 160)):
                         self.assertEqual(m.get32(session + 4 * off)[0], value)
 
+    def test_prewarm_only_at_wireless_hevc_start_without_a_viewer(self):
+        enabled = json.loads((BUILD / "z-tesla.build/manifest.json").read_text()).get("prewarm_carplay")
+        # Execute the original STARTED focus dispatch, no-viewer branch,
+        # and stop before its control notification. Both sockets remain real
+        # inputs to the test. Never fake a connected viewer for the sender.
+        for base in (0, 0x18000000):
+            for phone, mode, control, video, previous in (
+                    (5,2,0,0,3), (5,2,1,0,3), (5,2,0,1,3), (5,2,1,1,3),
+                    (5,1,0,0,3), (5,0,0,0,3), (1,2,0,0,3), (6,2,0,0,3),
+                    (5,2,0,0,2), (5,2,0,0,4)):
+                with self.subTest(phone=phone, mode=mode, control=control, video=video, previous=previous):
+                    m = Machine("z-tesla", base)
+                    ctx, frame = m.allocate(bytes(0x400)), m.allocate(bytes(0x40))
+                    m.put32(ctx + 0xc, previous)
+                    m.put32(ctx + 0x44, mode, 0xaabbcc01)
+                    m.put32(ctx + 0x5c, control)
+                    m.put32(ctx + 0x6c, video)
+                    m.put32(frame + 8, phone)
+                    m.put32(frame + 0x14, ctx)
+                    m.run(0x2fee4, (0,0,0,0,0,0,0,frame),
+                          boundary=base + (0x2ff3e if previous == 4 else 0x2ff20))
+                    warm = enabled and phone == 5 and mode == 2 and not (control or video) and previous == 3
+                    self.assertEqual(m.focus_changes, [0] if warm else [1] if previous == 4 else [1,1])
+                    self.assertEqual(m.get32(ctx + 0x48)[0], 0xaabbcc00 if warm else 0xaabbcc01)
+                    self.assertEqual(m.get32(ctx + 0x5c)[0], control)
+                    self.assertEqual(m.get32(ctx + 0x6c)[0], video)
+                    self.assertEqual(m.uc.reg_read(UC_ARM_REG_SP), m.top)
+
     def require_views(self):
         if not json.loads((BUILD / "libAirPlay.so.build/manifest.json").read_text()).get("view_areas"):
             self.skipTest("view area package only")
@@ -433,6 +464,8 @@ class NativeHEVCTests(unittest.TestCase):
             def check(dpi, width=1920, height=1080):
                 receiver.put32(frame+4, 60, height, width)
                 receiver.run(0x59038, (0,0,0,0,0,0,0,frame), boundary=base+0x59080)
+                self.assertEqual(files.pop(DIAG_ROOT+"size.txt"),
+                                 f"{width:08x} {height:08x} 0000003c\n".encode())
                 self.assertEqual(receiver.get32(frame+4, 3), (60, height, width))
                 self.assertEqual(receiver.get32(frame+28, 2),
                                  (height*254//(10*dpi), width*254//(10*dpi)))

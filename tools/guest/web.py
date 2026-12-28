@@ -9,12 +9,13 @@ usb = sys.argv[3:] == ['--usb']
 wifi = sys.argv[3:] == ["--wifi"]
 port = 19116 if wifi else 19115 if usb else 19114 if simulation else 19113
 if source:
-    if not wifi:
-        raise SystemExit("Use --source --wifi with the paired native receiver")
+    if not (wifi or usb):
+        raise SystemExit("Use --source with --wifi or --usb and the paired native receiver")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from player_patches import preview_files
     preview = preview_files(stock)
-    port = 19117
+    if wifi:
+        port = 19117
 control = 19002 if usb else 9112 if simulation else 19112
 def replace_once(data, old, new):
     if data.count(old) != 1:
@@ -32,7 +33,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(Path(__file__).with_name(path[1:]).read_bytes())
             return
-        if (wifi or usb) and path in ('/zq-native.txt', '/zq-video-area.txt', '/zq-dpi.txt'):
+        if (wifi or usb) and path in ('/zq-native.txt', '/zq-video-area.txt', '/zq-dpi.txt', '/zq-video-size.txt'):
             # Only the fixed read-only diagnostic endpoint. No client-supplied
             # host/path, credentials or redirects. Validate the adapter certificate.
             local = None

@@ -100,7 +100,7 @@ class PackageTests(unittest.TestCase):
         codec_status = self.root / "usr/z-loader/zjinnova/web/zq-codec.txt"
         codec_status.write_text("Codec change failed")
         checkpoints = [codec_status.with_name(f"zq-video-{name}.txt")
-                       for name in ("request", "phone", "sender", "output")]
+                       for name in ("request", "phone", "sender", "output", "area", "size")]
         for checkpoint in checkpoints:
             checkpoint.write_text("00000000 00000000 00000000\n")
         self.install(BUILD / f"restore_native_{PACKAGE_VERSION}.zip", "restore")
@@ -329,6 +329,9 @@ class PackageTests(unittest.TestCase):
             'process_sender="z-tesla"', 1)[0]
         seed = seed.replace("/misc/zq-native/active", "./active").replace("/data/local/tmp", "./prefs")
         seed = seed.replace("/usr/z-loader/zjinnova/web/zq-native.txt", "./status")
+        seed = seed.replace("/usr/z-loader/zjinnova/web/zq-video-size.txt", "./size")
+        if "rm -f ./size" in seed:
+            (self.root / "size").write_text("stale report")
         def boot():
             subprocess.run(["sh", "-c", seed], cwd=self.root, check=True)
         active = self.root / "active"
@@ -336,6 +339,7 @@ class PackageTests(unittest.TestCase):
         prefs.mkdir()
         mode, flag = prefs / "local_is_h264", prefs / "zq_hevc"
         boot()  # native restore leaves the TLS launcher but removes active
+        self.assertFalse((self.root / "size").exists())
         self.assertEqual(list(prefs.iterdir()), [])
         active.touch()
         boot()
@@ -478,7 +482,7 @@ sleep() { echo "$time $1" >> waits; }
             settings = z.read("usr/z-loader/zjinnova/web/zq-settings.js")
             self.assertIn(b"const NATIVE_HEVC = true;", settings)
             self.assertNotIn(b"const NATIVE_HEVC = false;", settings)
-            self.assertIn(b"if (NATIVE_HEVC) settings.vmode = 2;", settings)
+            self.assertRegex(settings, rb"if \(NATIVE_HEVC\) \{\s*settings\.vmode = 2;\s*settings\.fps = 60;")
             self.assertIn(b"This player always requests HEVC", settings)
             self.assertNotIn(b"zq-h264", settings)
             from build_patch import BUNDLE_PATH

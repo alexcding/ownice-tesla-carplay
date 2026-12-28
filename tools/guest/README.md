@@ -10,14 +10,40 @@ showing an old frame while its control socket still works. Restart the
 server after source changes. The server patches the page in memory and
 uses the installed receiver for live video and touch.
 
+The local timing panel shows the first control connection attempt, first
+successful open, first INIT, STARTED, video input and draw relative to page
+load. The touch line separates the age of the pointer event at dispatch
+from time in the handler through WebSocket send. Queued bytes are sampled
+before that write. The current player reports the next frame after a quiet
+period only for the matching press, including arrival to canvas submission.
+If the release was sent before arrival, it also reports release to arrival.
+The picture may be unrelated to the press. Physical screen latency is
+outside these measurements. Run
+`node tools/test_view_areas.cjs --source --fps60 --timing` to check this
+without a device. The fixture pauses video before the last gesture and
+resumes 40 ms after receiving its release.
+
 For the simulated receiver, run `node tools/test_view_areas.cjs --source`
-with one of `--stalled-layout`, `--wake-on-layout`, `--delayed-info`, `--cold-socket`, `--recover`
-or `--fps60`. The cold socket fixture reports STARTING before STARTED,
+with one of `--stalled-layout`, `--wake-on-layout`, `--delayed-info`,
+`--slow-state`, `--other-browser`, `--cold-socket`, `--recover`, `--fps60` or `--burst`.
+The burst fixture delivers three HEVC pictures every 50 ms and compares
+arrival and canvas submission gaps. It checks that the current source halves
+the count of gaps above 33.34 ms while retaining near-60 fps throughput.
+Pass an older package in place of `--source` to measure its default playback.
+Combine `--burst --timing` to stop the fixture after motion and verify the
+overlay reports zero new frames separately from the last motion sample.
+The headless fixture cannot measure physical display refresh or radio retries.
+The other-browser fixture starts with 1080 lines in local storage and
+a 1078-line receiver report. It requires a single 1920×1078/60 INIT.
+The cold socket fixture reports STARTING before STARTED,
 acknowledges the layout and returns video only on the second video socket.
 It checks that the player sends just one INIT. The recovery fixture starts
 in STARTED and stays silent until the player requests a different size.
 The delayed-info fixture holds back both UPDATE_INFO and video until the
-player requests a layout. These tests require Chrome, the Node ws module, ffmpeg with libx265, unzip
+player requests a layout. The slow-state fixture reloads a 1920×1078
+session and delays the new control report for one second. Both pages
+must request the same size to avoid restarting the phone.
+These tests require Chrome, the Node ws module, ffmpeg with libx265, unzip
 and the stock archive. They use loopback sockets only.
 
 In the scaled preview, the player uses `pointermove` because Chrome can
@@ -117,6 +143,10 @@ python3 tools/guest/usb.py
 python3 tools/guest/web.py build/runtime/stock.zip build/update_tesla_hevc_2.9.11-oc28.zip --usb
 ```
 
+For a matching paired receiver, the second command can instead use
+`python3 -I tools/guest/web.py build/runtime/stock.zip --source --usb`.
+This serves the same local source as the Wi-Fi preview on the USB port.
+
 Open http://127.0.0.1:19115/player.html on the Mac. The local player requests
 HEVC on first use. Its control, video and audio WebSockets reach the installed
 receiver over ADB with TLS certificate verification. The phone still connects
@@ -158,6 +188,11 @@ Only `--frame-timing` packages also report raw screen callback deltas and
 the rate at which the converter hands pictures to the receiver. Transit
 change measures the growth or shrinkage of the delay from that callback
 to the browser across the sample. It cannot measure one-way latency.
+With valid receiver timestamps the overlay also splits input intervals
+above 33.34 ms into those already long at the receiver and those that
+crossed the threshold afterwards. The latter include adapter processing,
+TCP, Wi-Fi and browser scheduling. The counters compare the same frames
+at both ends and reset after an input pause above 250 ms.
 
 With the simulator running and oc28 loaded, http://127.0.0.1:19114/resize.html
 exercises trusted iframe resizes before and after the delayed first frame.

@@ -4,7 +4,7 @@ import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
 const source = readFileSync(new URL("../player/worker.js", import.meta.url), "utf8");
-function run(input, {reset, queued=false, smooth=false, resetId="ResetRenderer"}={}) {
+function run(input, {reset, queued=false, smooth=false, hevc=true, resetId="ResetRenderer", dragAt=[], generation=0}={}) {
   const timers = new Map(), drawn = [], closed = [], notes = [];
   let time = 0, sequence = 0, listener;
   const context = vm.createContext({
@@ -15,7 +15,7 @@ function run(input, {reset, queued=false, smooth=false, resetId="ResetRenderer"}
     paint(frame){drawn.push([frame.timestamp,time]);},
   });
   vm.runInContext(source, context);
-  vm.runInContext('hevc=true; canvas={}; ctx={drawImage:paint,clearRect(){}}; decoder={decodeQueueSize: '+Number(queued)+',close(){}}',context);
+  vm.runInContext('hevc='+hevc+'; canvas={}; ctx={drawImage:paint,clearRect(){}}; decoder={decodeQueueSize: '+Number(queued)+',close(){}}',context);
   function advance(now) {
     for (const [id,timer] of timers) if (timer.at<=now) {
       time = timer.at; timers.delete(id); timer.fn();
@@ -24,13 +24,14 @@ function run(input, {reset, queued=false, smooth=false, resetId="ResetRenderer"}
   }
   for (const [i,t] of input.entries()) {
     advance(t);
+    if (dragAt.includes(i)) listener({data:{id:"Drag",generation}});
     context.frame = {timestamp:i,close:()=>closed.push(i)};
     vm.runInContext("arrivals.set(frame.timestamp,performance.now()); onDecoded(frame)",context);
     if (reset===i) {
       listener({data:{id:resetId, generation:7}});
       assert.equal(timers.size,0);
     }
-    if (!smooth) assert.ok(timers.size<=1);
+    assert.ok(timers.size<=(hevc?2:6));
   }
   advance(time+(smooth?250:50));
   assert.deepEqual(closed,input.map((_,i)=>i));
@@ -60,8 +61,42 @@ console.log('Synthetic alternating early frames, 60 fps', {inputErrorMs:meanErro
   outputErrorMs:meanError(output),meanHoldMs:waits.reduce((a,b)=>a+b)/waits.length,frames:output.length});
 assert.deepEqual(run([0,2,3,4,6,600]).drawn.map(d=>d[0]),[0,1,2,3,4,5]);
 assert.deepEqual(run([0,2,3],{reset:1}).drawn,[[0,0],[2,3]]);
+// Real receivers can deliver three pictures in a single Wi-Fi burst.
+// A stale Smooth preference must have no effect on native HEVC.
+const triples = series.map((_,i)=>Math.floor(i/3)*50);
+const spaced = run(triples).drawn;
+assert.deepEqual(run(triples,{smooth:true}).drawn,spaced);
+assert.deepEqual(spaced.map(d=>d[0]),series.map((_,i)=>i));
+assert.ok(spaced.every(([i,t])=> t>=triples[i] && t-triples[i]<=24.001));
+assert.ok(spaced.every(([,t],i)=>!i || (t-spaced[i-1][1]>=7 && t-spaced[i-1][1]<27)));
+const settled = [0,1,2,...series.slice(1,40).map(t=>t+2)];
+assert.equal(run(settled).drawn.at(-1)[1],settled.at(-1));
+// A 60 Hz sender with 3 ms of alternating transport jitter never
+// satisfies the narrow 2 ms test. Do not keep the initial burst's hold.
+const recovering = [0,1,2,...series.slice(1,61).map((t,i)=>2+t+(i%2?0:3))];
+const recovered = run(recovering).drawn;
+assert.deepEqual(recovered.map(([i])=>i),recovering.map((_,i)=>i));
+assert.ok(recovered.slice(-30).every(([i,t])=>t-recovering[i]<4));
+assert.ok(recovered.every(([,t],i)=>!i || t-recovered[i-1][1]<21));
+assert.deepEqual(run([0,1,2,300]).drawn.at(-1),[3,300]);
+// A drag hint limits new picture deadlines, preserves pending order,
+// expires after release, and cannot affect a replacement session.
+const dragInput = [0,1,2,19,36,250,251,252,269];
+const normal = run(dragInput).drawn;
+const direct = run(dragInput,{dragAt:[2]}).drawn;
+assert.deepEqual(direct.map(d=>d[0]),normal.map(d=>d[0]));
+assert.deepEqual(direct.slice(0,3),normal.slice(0,3));
+assert.equal(direct[3][1],38);
+assert.equal(direct[4][1],50);
+assert.ok(direct[4][1] < normal[4][1]);
+assert.deepEqual(direct.slice(5),normal.slice(5));
+assert.deepEqual(run(dragInput,{dragAt:[0],generation:1}).drawn,normal);
+assert.deepEqual(run(dragInput,{dragAt:[0],reset:0}).drawn,run(dragInput,{reset:0}).drawn);
+assert.deepEqual(run(series,{dragAt:[0,5,10]}).drawn,run(series).drawn);
+assert.equal(run([0,1,2,3,4,5,6,7,8],{hevc:false,smooth:true}).drawn.length,9);
 for (const resetId of ["ResetRenderer", "ClearBuffer"]) {
-  const options = {smooth:true,reset:1,resetId};
+  assert.deepEqual(run([0,1,2,3],{reset:2,resetId}).drawn,[[0,0],[3,3]]);
+  const options = {hevc:false,smooth:true,reset:1,resetId};
   const silent = run([0,10], options);
   assert.deepEqual(silent.drawn, []);
   assert.ok(!silent.notes.some(n => n.id === "render"));
@@ -111,6 +146,19 @@ for (let i=0; i<=40; i++) {
 }
 assert.match(vm.runInContext("screenTiming()",context),/16667\/16667 .*1000.0 ticks\/ms/);
 assert.match(vm.runInContext("screenTiming()",context),/Receiver 60.0 fps .*transit change 0 ms/);
+// Identical total durations can hide a late frame followed by a burst.
+// Compare each gap to the matching receiver interval, including the
+// opposite case where the browser catches up after a slow conversion.
+vm.runInContext(`
+  tickGaps.splice(0, tickGaps.length, [41,41,41], [16,40,16], [40,16,40],
+    ...Array.from({length:5},()=>[16,16,16]));
+`,context);
+assert.match(vm.runInContext("screenTiming()",context),
+  /transit change 0 ms\nInput gaps .*also at receiver 1 .*only after receiver 1/);
+vm.runInContext("tickGaps[0][2]=NaN",context);
+assert.doesNotMatch(vm.runInContext("screenTiming()",context),/Input gaps|Receiver/);
+vm.runInContext("removeTiming(packet,1100)",context);
+assert.equal(vm.runInContext("screenTiming()",context),"", "no stale summary after a pause");
 for (const offset of [0,3,4,5,6,7,8,23,24,39,40,47,48]) {
   const damaged = context.packet.slice();
   damaged[picture.length+offset] = 255;

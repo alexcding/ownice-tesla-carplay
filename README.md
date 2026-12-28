@@ -71,8 +71,10 @@ adapter's own web page, no terminal needed.
   and 50–60 fps with H.264 while moving. An idle CarPlay screen sends only a few frames.
 - **Low-latency decoder setup:** `optimizeForLatency` with hardware preferred, and an
   automatic fallback through simpler configurations if the browser refuses one.
-- **Smooth playback mode** (optional): a small adaptive jitter buffer (p90 arrival jitter
-  + 20 ms, 30–200 ms) for uneven Wi-Fi.
+- **Automatic HEVC playback** draws the first picture immediately and spaces
+  early frames in bursts. It holds at most two decoded frames and targets a
+  maximum of 24 ms from arrival, including decode time. A busy browser can
+  miss that deadline. Regular 60 Hz input needs no extra wait.
 - **Full-screen and side-window layouts:** the picture is fitted and touch-mapped correctly
   after resizing (side window → full screen), at any resolution.
 
@@ -86,6 +88,10 @@ adapter's own web page, no terminal needed.
   `pointermove` otherwise. Repeated points are skipped. A cancelled drag releases
   at the last known point. Older browsers without Pointer Events keep the vendor
   handlers. The old Raw/Stock setting is ignored.
+- **Drag response** uses shorter HEVC frame holds during sustained movement.
+  After 200 ms of dragging, changed points tell the worker to reduce delay
+  where possible. Closely spaced bursts retain their normal pacing. The hint
+  expires 160 ms after the last update. Taps still send immediately.
 - **Quieter hot paths:** no per-move console logging and no per-frame UI update; frame
   buffers are transferred to the worker, not copied.
 - **Touch→frame** measured at about 157 ms median (Mac Chrome) with decode at about 2 ms.
@@ -170,12 +176,16 @@ A **Video** button (camera icon) next to the player's settings button opens a pa
 
 | Setting | Options |
 |---|---|
-| Resolution | Auto (screen), Auto HD, 540p, 720p, 900p, 1080p, 1440p |
-| Frame rate | 30, 60 |
+| Display | Paired layouts use 1080p with 100, 120 (default), 140 or 160 DPI. Other builds offer Auto, Auto HD, 540p, 720p, 900p, 1080p and 1440p. |
+| Frame rate | Native HEVC always requests 60 fps, including after an upgrade from a saved 30 fps preference. Web-only builds offer 30 or 60. |
 | Video | HEVC on native oc28. Web-only builds offer H.264 and JPEG. |
-| Playback | Low latency, Smooth |
+| Playback | Automatic for native HEVC, including upgrades with a saved Smooth preference. Web-only builds retain Low latency and Smooth. |
 | Video socket | Worker (fast), Page (stock) |
 | Debug overlay | Off, On |
+
+**Save all & reload** confirms a changed DPI on the adapter before reloading the
+paired player. Restart the adapter to apply the new physical display dimensions
+to CarPlay. DPI can affect UI scale. It leaves the pixel count unchanged.
 
 The panel also shows live stream stats: codec, size, fps shown/received, decode time,
 queue, bitrate and bits per pixel, resyncs and frame gaps. It shows touch input delay,
@@ -292,6 +302,14 @@ samples boot stages, `--trace-cpu` samples CPU, radio and TCP counters and
 `--frame-timing` adds 49 bytes per HEVC picture to compare the stream timestamp
 and the receiver's monotonic clock. Leave these probes off for everyday use.
 The flags require a matching full installation.
+
+For the phone-first startup experiment, add `--prewarm-carplay` to the
+two-layout build. When wireless CarPlay starts in HEVC with no browser
+connected, the receiver requests video immediately. This can increase phone
+power consumption and Wi-Fi activity before anyone opens the player.
+Omit the flag and reinstall the full package to disable it. The paired
+player also reads the receiver's display dimensions in parallel with the
+control handshake to avoid restarting CarPlay from an older browser size.
 
 Flash a build over the adapter's web API, then power-cycle:
 

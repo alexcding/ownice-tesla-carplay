@@ -9,10 +9,7 @@ function displayDpiPanel() {
   const note = document.createElement("div");
   note.className = "info";
   note.setAttribute("role", "status");
-  const save = document.createElement("button");
-  save.className = "apply";
-  save.textContent = "Save DPI";
-  root.append(heading, row, note, save);
+  root.append(heading, row, note);
   const options = [100, 120, 140, 160];
   let selected, stored, saving = false, generation = 0;
   const buttons = options.map(dpi => {
@@ -29,11 +26,9 @@ function displayDpiPanel() {
       button.setAttribute("aria-pressed", String(selected === options[i]));
       button.disabled = saving;
     });
-    save.hidden = !selected || selected === stored;
-    save.disabled = saving;
     note.textContent = message || (selected !== stored ?
-      "Restart the adapter after saving. Video stays at 1080p." :
-      "120 is the default. Higher DPI requests larger icons and text.");
+      "Restart the adapter after saving to apply DPI. Video stays at 1080p." :
+      "DPI changes the requested size of icons and text. Video stays at 1080p.");
   }
   async function read() {
     const r = await fetch("/zq-dpi.txt", {cache:"no-store", signal:AbortSignal.timeout(1500)});
@@ -42,26 +37,31 @@ function displayDpiPanel() {
     if (!r.ok || !/^(100|120|140|160)\n$/.test(text)) throw Error("DPI unavailable");
     return Number(text);
   }
-  save.onclick = async () => {
-    if (saving || !options.includes(selected) || selected === stored) return;
+  async function save() {
+    if (saving) return false;
+    if (!options.includes(selected) || selected === stored) return true;
     generation++;
     saving = true;
     render("Saving on the adapter…");
-    let message = "Couldn’t confirm the save. Check the connection and try again.";
     try {
       window.__zq.sendDpi(selected);
       for (const delay of [100, 250, 600]) {
         await new Promise(resolve => setTimeout(resolve, delay));
-        if (await read() !== selected) continue;
+        try {
+          if (await read() !== selected) continue;
+        } catch { continue; }
         stored = selected;
-        message = "Saved "+stored+" DPI. Restart the adapter to apply.";
-        break;
+        return true;
       }
-    } catch { /* A missing acknowledgement must never look like success. */ }
-    saving = false;
-    render(message);
-  };
-  return {root, async refresh() {
+    } catch { /* No control connection. Keep the selection for a retry. */ }
+    finally {
+      saving = false;
+      render(stored === selected ? "Saved "+stored+" DPI. Restart the adapter to apply." :
+        "Couldn’t confirm DPI. Check the connection and try again.");
+    }
+    return false;
+  }
+  return {root, save, async refresh() {
     if (saving) return;
     const id = ++generation;
     stored = selected = undefined;

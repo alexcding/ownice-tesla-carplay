@@ -130,6 +130,23 @@ class ReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'payload mismatch'):
                     poly.patch_binary(a, b[len(a):-1], meta['poly1305']['entries'])
 
+    def test_prewarm_keeps_both_pinned_arm_stages(self):
+        import build_poly1305 as poly
+        with tempfile.TemporaryDirectory(prefix="prewarm-") as directory:
+            package = Path(directory)/"trial.zip"
+            self.build(package, "--native-hevc", "--native-video-diag", "--keep-compressed-video-focus",
+                       "--native-view-areas", "--prewarm-carplay")
+            with zipfile.ZipFile(package) as archive:
+                data = archive.read("usr/z-loader/bin/z-tesla")
+                meta = json.loads(archive.read("misc/zq-native/crypto-build.json"))
+                self.assertEqual(meta["chacha20"]["base_identity"], "hevc-oc28-views-prewarm")
+                intermediate = meta["chacha20"]["patched_sha256"]
+                self.assertNotEqual(intermediate, poly.INPUT_SHA)
+                self.assertEqual(meta["poly1305"]["input_sha256"], intermediate)
+                self.assertEqual(crypto.digest(data), poly.PINNED_OUTPUTS[intermediate])
+                start = meta["chacha20"]["new_segment_offset"] + meta["chacha20"]["new_segment_bytes"]
+                self.assertEqual(crypto.digest(data[start:]), poly.CODE_SHA)
+
     def test_web_only_preserves_installed_receiver_and_recovery_exceptions_are_explicit(self):
         with tempfile.TemporaryDirectory(prefix='crypto-preservation-') as temporary:
             for name, options in [('web', []), ('native-test', ['--native-test']),

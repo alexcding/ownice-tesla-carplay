@@ -299,6 +299,8 @@ def main():
                     help="append the ScreenStream callback timestamp to each HEVC picture for diagnostics")
     ap.add_argument("--fast-carplay", action="store_true",
                     help="BOX_1189B trial: overlap Bluetooth and receiver startup with browser services")
+    ap.add_argument("--prewarm-carplay", action="store_true",
+                    help="trial: request wireless HEVC video at session start even before a browser connects")
     ap.add_argument("--keep-compressed-video-focus", "--hevc-keep-video-focus",
                     dest="hevc_keep_video_focus", action="store_true",
                     help="experimental: retain compressed video focus across browser disconnect")
@@ -313,6 +315,8 @@ def main():
         ap.error("--arm-poly1305 requires --native-view-areas")
     if args.frame_timing and not args.native_video_diag:
         ap.error("--frame-timing requires --native-video-diag")
+    if args.prewarm_carplay and not args.native_view_areas:
+        ap.error("--prewarm-carplay requires --native-view-areas")
     if (args.trace_startup or args.fast_carplay or args.trace_cpu) and (not args.native_hevc or args.native_only):
         ap.error("CarPlay startup experiments require a complete HEVC build")
     boot_test = args.wifi_fast_boot or args.wifi_boot_ht40
@@ -384,6 +388,11 @@ def main():
     if args.native_hevc and not args.native_only:
         launcher = tls_patches.Z_TESLA_SH_PATH
         scripts[launcher] = player_patches.apply(scripts[launcher], HEVC_DEFAULT_PATCHES)
+        if args.native_view_areas:
+            scripts[launcher] = player_patches.apply(scripts[launcher], [
+                ("clear the previous display report before receiver startup", "# HEVC startup policy",
+                 "# HEVC startup policy\nrm -f /usr/z-loader/zjinnova/web/zq-video-size.txt", 1),
+            ])
     if args.tls_chacha:
         files[tls_patches.CONF_PATH] = tls_patches.CONF
     entries = {dest: (content, 0o644) for dest, content in files.items()}
@@ -444,7 +453,7 @@ def main():
                         name, base.read(path), Path(directory) / (name + ".build"),
                         diagnostics=args.native_video_diag,
                         keep_video_focus=args.hevc_keep_video_focus, view_areas=args.native_view_areas,
-                        frame_timing=args.frame_timing)
+                        frame_timing=args.frame_timing, prewarm_carplay=args.prewarm_carplay)
                     if name == 'z-tesla':
                         content, crypto_report = build_crypto_neon.patch_binary(content, *crypto_payload)
                         if args.arm_poly1305:

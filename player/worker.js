@@ -1,14 +1,13 @@
 // Low-latency video worker for the zjinnova player.
 // Drop-in replacement for the stock web/worker.js: same message protocol
-// (InitRenderer, ResetRenderer, Data, ClearBuffer, UpdateFrame), but decodes
-// H.264 (Annex B) with WebCodecs instead of only drawing JPEG frames.
+// (InitRenderer, ResetRenderer, Data, ClearBuffer, UpdateFrame), with
+// WebCodecs for HEVC and H.264 (Annex B) in addition to JPEG.
 //
 // Extra messages to the page (handled by the patched bundle):
 //   {id: "resync"}  reopen the video socket; a new socket starts with SPS/IDR
 //   {id: "stats"}   once per second, shown in the Video settings panel
 //   {id: "ws"}      events of a worker-owned video socket (WsOpen/WsSend/WsClose)
-//   {id: "wake"}    first frame after a still screen, as an epoch time (touch-to-frame
-//                   latency in the Video panel)
+//   {id: "wake"}    arrival and canvas submission of the first picture after idle
 //
 // Backlog recovery and smooth pacing follow DiPlay's measurements
 // (VideoBacklogRecovery.kt, docs/SMOOTH_WIRELESS.md).
@@ -29,12 +28,18 @@ const STALL = 500; // decoder holds queued input this long without progress
 const RESYNC_INTERVAL = 1000; // at most one resync per second
 const KEYFRAME_TIMEOUT = 3000; // still no key frame after a resync: try again
 
-// Smooth pacing (ms)
+// Web-only Smooth pacing (ms)
 const WINDOW = 120; // arrivals used for the jitter estimate
 const MIN_DELAY = 30;
 const MAX_DELAY = 200;
 const MARGIN = 20;
 const MAX_PENDING = 6; // decoded frames waiting to be shown
+
+// Automatic HEVC pacing
+const FRAME_MS = 1000 / 60;
+const HEVC_MAX_HOLD = 24; // includes decode time
+const DRAG_STEP = 12;
+const HEVC_PENDING = 2; // enough to spread a three-picture burst
 
 const RENDER_NOTE_INTERVAL = 250; // ms between "render" notes to the page
 
@@ -67,6 +72,7 @@ let frameDimen = {w: 0, h: 0};
 
 const arrivals = new Map(); // chunk timestamp -> arrival time, insertion ordered
 let lastInput = 0;
+let wakePicture = null;
 let lastQueued = 0; // arrival time of the newest chunk sent to the decoder
 let lastProgress = 0; // last time the decoder consumed input or produced output
 let decoderReady = false; // the current decoder has consumed input (configure is done)
@@ -85,11 +91,12 @@ const intervals = [];
 let smoothDelay = 90;
 let smoothCounter = 0; // frames since the last delay re-evaluation
 let smoothFrameMs = 1000 / 60; // median frame interval, refreshed with the delay
-let lastShow = 0;
+let lastShow = -Infinity;
 let lastShownStamp = -1; // timestamp of the last frame drawn, to keep display order
-const pending = new Map(); // Smooth timer -> frame, owned until draw or reset
+const pending = new Map(); // timer -> decoded picture, owned until draw or reset
 let renderGeneration = 0;
-let burstFrame = null, burstTimer = 0, lastDraw = -Infinity;
+let previousArrival = -Infinity, regularIntervals = 0, steadyIntervals = 0;
+let dragUntil = -Infinity;
 let paced = 0, heldMs = 0;
 
 const stats = {inFrames: 0, inBytes: 0, shown: 0, late: 0, dropped: 0, resyncs: 0, decodeMs: 0, gaps: 0, keys: 0,
@@ -294,6 +301,11 @@ function draw(source, w, h) {
   // The page remembers early paints until STARTED. Notify immediately
   // after each reset, then spare the main thread a task per frame.
   const now = performance.now();
+  if (wakePicture && source.timestamp === wakePicture.stamp) {
+    self.postMessage({id:"wake", t:performance.timeOrigin + wakePicture.arrival,
+      drawMs:now - wakePicture.arrival, generation:renderGeneration, sock:socketId});
+    wakePicture = null;
+  }
   if (now - lastRenderNote >= RENDER_NOTE_INTERVAL) {
     lastRenderNote = now;
     self.postMessage({id: "render", generation: renderGeneration, sock: socketId});
@@ -313,43 +325,6 @@ function showFrame(frame) {
   frame.close();
 }
 
-// HEVC often comes in pairs a few ms apart after a radio delay. Space
-// the pair without buffering a full frame on normal 60 Hz input. Keep
-// at most one decoded frame, never time out compressed reference frames.
-function drawBurst(frame, canWait) {
-  flushBurst();
-  const now = performance.now();
-  // Leave a small margin for timer slippage on a 60 Hz display.
-  const wait = canWait ? Math.min(12, lastDraw + 16 - now) : 0;
-  if (wait < 2) {
-    lastDraw = now;
-    showFrame(frame);
-    return;
-  }
-  burstFrame = {frame, since: now};
-  burstTimer = setTimeout(flushBurst, wait);
-}
-
-function flushBurst() {
-  if (!burstFrame) return;
-  clearTimeout(burstTimer);
-  const {frame, since} = burstFrame;
-  burstFrame = null;
-  lastDraw = performance.now();
-  heldMs += lastDraw - since;
-  paced++;
-  showFrame(frame);
-}
-
-function resetBurst() {
-  if (burstFrame) {
-    clearTimeout(burstTimer);
-    burstFrame.frame.close();
-    burstFrame = null;
-  }
-  lastDraw = -Infinity;
-}
-
 function median(values) {
   const s = [...values].sort((a, b) => a - b);
   return s[s.length >> 1];
@@ -360,8 +335,7 @@ function percentile(values, p) {
   return s[Math.min(s.length - 1, Math.floor(s.length * p))];
 }
 
-// Smooth mode: show each frame at arrival + adaptive delay, spaced at least
-// one frame interval apart, instead of as soon as it is decoded.
+// Smooth mode estimates arrival jitter independently of decoder timing.
 function updateSmoothDelay(interval) {
   intervals.push(interval);
   if (intervals.length > WINDOW) intervals.shift();
@@ -377,22 +351,58 @@ function updateSmoothDelay(interval) {
   smoothDelay += Math.max(-7.5, Math.min(15, goal - smoothDelay));
 }
 
+function showPendingThrough(timer) {
+  if (timer !== undefined && !pending.has(timer)) return;
+  for (const [id, {frame, since}] of pending) {
+    clearTimeout(id);
+    pending.delete(id);
+    heldMs += performance.now() - since;
+    paced++;
+    showFrame(frame);
+    if (id === timer) break;
+  }
+}
+
 function scheduleFrame(frame, arrival) {
   const now = performance.now();
-  let at = Math.max(arrival + smoothDelay, lastShow + smoothFrameMs * 0.9);
-  if (at - now > MAX_DELAY) at = now + smoothDelay; // never let pacing build up latency
-  if (at <= now || pending.size >= MAX_PENDING) {
+  let at;
+  if (hevc) {
+    // Only hold early pictures. A first picture or a new burst after
+    // idle is due immediately. Base the next deadline on the planned
+    // time so a late browser timer cannot accumulate delay.
+    const gap = arrival - previousArrival;
+    previousArrival = arrival;
+    const jitter = Math.abs(gap - FRAME_MS);
+    regularIntervals = jitter < 2 ? regularIntervals + 1 : 0;
+    steadyIntervals = jitter < 4 ? steadyIntervals + 1 : 0;
+    // Drain gently after three regular frames. Once the stream has
+    // stayed near 60 Hz for 200 ms, also drain through small variations
+    // in arrival time instead of carrying the previous burst's delay.
+    const step = FRAME_MS - (steadyIntervals >= 12 ? 3 : regularIntervals >= 3 ? 1 : 0);
+    at = Math.min(arrival + HEVC_MAX_HOLD, lastShow + step);
+    // During a drag, trim excess delay while preserving spacing for
+    // clustered arrivals. Never pull a picture ahead of a pending one.
+    if (now < dragUntil && gap >= DRAG_STEP) {
+      at = Math.min(at, Math.max(arrival, lastShow) + DRAG_STEP);
+    }
+    if (at - now < 2 || decoder?.decodeQueueSize) at = now;
+  } else {
+    // Optional jitter buffer for the web-only AVC player.
+    at = Math.min(now + MAX_DELAY, Math.max(arrival + smoothDelay, lastShow + smoothFrameMs * 0.9));
     if (at <= now) stats.late++;
+  }
+  if (at <= now) {
+    showPendingThrough();
     lastShow = now;
     showFrame(frame);
     return;
   }
+  // Never display a newer picture ahead of a pending one. Under
+  // pressure release only the oldest, preserving the order of the rest.
+  if (pending.size >= (hevc ? HEVC_PENDING : MAX_PENDING)) showPendingThrough(pending.keys().next().value);
   lastShow = at;
-  const timer = setTimeout(() => {
-    if (!pending.delete(timer)) return;
-    showFrame(frame);
-  }, at - now);
-  pending.set(timer, frame);
+  const timer = setTimeout(() => showPendingThrough(timer), at - now);
+  pending.set(timer, {frame, since: now});
 }
 
 function onDecoded(frame) {
@@ -408,19 +418,29 @@ function onDecoded(frame) {
   if (arrival !== undefined) {
     stats.decodeMs = stats.decodeMs * 0.9 + (performance.now() - arrival) * 0.1;
   }
-  if (SMOOTH && arrival !== undefined) scheduleFrame(frame, arrival);
-  else if (hevc) drawBurst(frame, arrival !== undefined && !decoder?.decodeQueueSize);
-  else showFrame(frame);
+  if (arrival !== undefined && (hevc || SMOOTH)) {
+    scheduleFrame(frame, arrival);
+  } else {
+    if (pending.size) showPendingThrough();
+    showFrame(frame);
+  }
 }
 
 function closeDecoder() {
-  resetBurst();
-  for (const [timer, frame] of pending) {
+  for (const [timer, {frame}] of pending) {
     clearTimeout(timer);
     frame.close();
   }
   pending.clear();
-  lastShow = 0;
+  wakePicture = null;
+  lastShow = -Infinity;
+  previousArrival = -Infinity;
+  dragUntil = -Infinity;
+  regularIntervals = steadyIntervals = 0;
+  smoothDelay = 90;
+  smoothCounter = 0;
+  smoothFrameMs = FRAME_MS;
+  intervals.length = 0;
   if (decoder && decoder.state !== "closed") decoder.close();
   decoder = null;
   codec = "";
@@ -507,7 +527,7 @@ function openDecoder(newCodec) {
     onDecoderError(e, true);
     return;
   }
-  sendLog(`decoder configured: ${newCodec}${tuned ? "" : " (plain)"}${SMOOTH ? " (smooth)" : ""}`);
+  sendLog(`decoder configured: ${newCodec}${tuned ? "" : " (plain)"}${SMOOTH && !hevc ? " (smooth)" : ""}`);
 }
 
 // Drop everything queued and ask the page for a fresh video socket (new IDR).
@@ -577,13 +597,13 @@ function checkBacklog(now) {
 
 function decodeH264(data, now) {
   stats.inFrames++;
-  if (lastInput && now - lastInput > PAUSE_GAP) {
-    self.postMessage({id: "wake", t: performance.timeOrigin + now});
+  const afterIdle = lastInput && now - lastInput > PAUSE_GAP;
+  if (afterIdle) {
     // Still screen: frames the decoder held during the pause are not a backlog.
     arrivals.clear();
     softSince = 0;
     lastProgress = now; // nor is input a decoder kept until more arrived
-  } else if (lastInput && SMOOTH) {
+  } else if (lastInput && SMOOTH && !hevc) {
     updateSmoothDelay(now - lastInput);
   }
   lastInput = now;
@@ -624,6 +644,7 @@ function decodeH264(data, now) {
   // CarPlay sends key frames rarely, so deltas are never dropped individually:
   // recovery always goes through a resync to a fresh IDR.
   timestamp += 1;
+  if (afterIdle) wakePicture = {stamp:timestamp, arrival:now};
   if (decoder.decodeQueueSize === 0) lastProgress = now; // stall clock starts with queued input
   arrivals.set(timestamp, now);
   lastQueued = now;
@@ -660,7 +681,10 @@ function removeTiming(d, now) {
     tickGaps.push([Number(tick - previousTick), now - tickArrival,
       us && previousUs ? ((us - previousUs) >>> 0)/1000 : NaN]);
     if (tickGaps.length > 360) tickGaps.shift();
-  } else tickGaps.length = 0;
+  } else {
+    tickGaps.length = 0;
+    clockSummary = "";
+  }
   previousTick = tick;
   previousUs = us;
   tickArrival = now;
@@ -673,9 +697,22 @@ function screenTiming() {
     const scale = ticks.reduce((sum,v)=>sum+v,0) / elapsed;
     const native = tickGaps.map(pair=>pair[2]);
     const duration = native.reduce((a,b)=>a+b,0);
-    const receiver = duration>0 ? "Receiver "+(1000*native.length/duration).toFixed(1)+
-      " fps · p95 "+percentile(native,0.95).toFixed(1)+" ms · transit change "+
-      Math.round(elapsed-duration)+" ms\n" : "";
+    let receiver = "";
+    if (duration > 0) {
+      // A delay followed by a burst cancels out in the cumulative transit
+      // change. Compare the same two frames at each end. This includes
+      // sender and browser scheduling as well as the network.
+      let shared = 0, downstream = 0;
+      for (const [,arrival,converted] of tickGaps) {
+        if (arrival <= 33.34) continue;
+        if (converted > 33.34) shared++;
+        else downstream++;
+      }
+      receiver = "Receiver "+(1000*native.length/duration).toFixed(1)+
+        " fps · p95 "+percentile(native,0.95).toFixed(1)+" ms · transit change "+
+        Math.round(elapsed-duration)+" ms\n"+
+        "Input gaps >33 ms · also at receiver "+shared+" · only after receiver "+downstream+"\n";
+    }
     clockSummary = "Screen ticks p50/p95 " + median(ticks) + "/" + percentile(ticks,0.95) +
       " · ~" + scale.toFixed(1) + " ticks/ms · n=" + ticks.length;
     clockSummary = receiver + clockSummary;
@@ -793,8 +830,8 @@ setInterval(() => {
     fps: stats.shown,
     decodeMs: Math.round(stats.decodeMs),
     queue: decoder ? decoder.decodeQueueSize : 0,
-    smooth: SMOOTH,
-    delayMs: SMOOTH ? Math.round(smoothDelay) : 0,
+    smooth: SMOOTH && !hevc,
+    delayMs: SMOOTH && !hevc ? Math.round(smoothDelay) : 0,
     late: stats.late,
     resyncs: stats.resyncs,
     gaps: stats.gaps,
@@ -843,6 +880,11 @@ self.addEventListener("message", ({data: msg}) => {
     case "Data":
       handleData(msg.data);
       break;
+    case "Drag":
+      // Cover the final motion coming back from the phone. Expire
+      // automatically even if pointer capture or the page disappears.
+      if (msg.generation === renderGeneration) dragUntil = performance.now() + 160;
+      break;
     case "WsOpen":
       openSocket(msg.sock, msg.url);
       break;
@@ -866,7 +908,10 @@ self.addEventListener("message", ({data: msg}) => {
           performance.now() - lastData >= 1200) resync("no video after layout change");
       break;
     case "UpdateFrame":
-      flushBurst();
+      if (hevc && (msg.w !== frameDimen.w || msg.h !== frameDimen.h)) {
+        showPendingThrough();
+        lastShow = previousArrival = -Infinity;
+      }
       frameDimen = {w: msg.w, h: msg.h};
       break;
   }
