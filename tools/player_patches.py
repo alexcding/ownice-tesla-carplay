@@ -197,6 +197,8 @@ BUNDLE_PATCHES = [
 
 
 VIEW_SETTINGS_PATCHES = [
+    ("enable synchronized canvas cropping on the paired receiver",
+     'window.__zq = {', 'window.__zq = {pairedViews:true,', 1),
     ("load adapter DPI controls only with the paired native receiver",
      'function buildUI() {',
      (Path(__file__).resolve().parents[1] / "player/display-dpi.js").read_text() +
@@ -220,12 +222,20 @@ VIEW_SETTINGS_PATCHES = [
 def view_area_patches():
     controller = (Path(__file__).resolve().parents[1] / "player/view-areas.js").read_text()
     return [
+        ("wake a silent paired display even before the first UPDATE_INFO",
+         'Xn(!0);return true})',
+         'if(!zqFit&&!n.receivedVideo&&n.retries===0&&__zq.lastInit?.w===1920)'
+         'zqAreas.wake(Fn,yt);Xn(!0);return true})', 1),
         ("connect the layout controller to this player instance", 'let zqFit=null;',
          'let zqFit=null;__zq.sendDpi=dpi=>{if(![100,120,140,160].includes(dpi)||e?.readyState!==lt.OPEN)'
          'throw Error("DPI unavailable");He({message_id:me.REQUEST_VIDEO_FOCUS,video_focus_request:0x5b000000|(dpi<<8)})};' + controller +
          'const zqAreas=createViewAreas({'
          'ready:()=>!f&&e?.readyState===lt.OPEN&&g.value===Se.STARTED&&'
-         'gs===ft.CARPLAY_WIRELESS&&n?.zqPainted&&!!zqFit,'
+         # A pending layout may wake a silent receiver. Only attach() after
+         # a supported UPDATE_INFO allows the controller to call zqFit.
+         'gs===ft.CARPLAY_WIRELESS&&n?.readyState===lt.OPEN&&'
+         '(n.zqPainted||n.retries>0),'
+         'submitted:()=>{n.zqLayoutAccepted=!0},'
          'send:word=>He({message_id:me.REQUEST_VIDEO_FOCUS,video_focus_request:word}),'
          'report:text=>{__zq.areaStatus=text},refresh:(focus=true)=>{const {w,h}=zqFit();'
          '__zq.streamFrame(w,h);A.postMessage({id:"UpdateFrame",w,h});if(focus)Xn(!0)}});', 1),
@@ -258,3 +268,21 @@ def apply(text, patches, strict=True):
             continue
         text = text.replace(old, new)
     return text
+
+
+def preview_files(stock):
+    """Read only browser assets and apply the paired player patches in memory."""
+    root = Path(__file__).resolve().parents[1] / "player"
+    bundle = "/assets/index.0917c25d.js"
+
+    def web(path):
+        return stock.read("usr/z-loader/zjinnova/web" + path).decode()
+
+    return {
+        "/player.html": apply(web("/player.html"), PLAYER_HTML_PATCHES),
+        bundle: apply(web(bundle), BUNDLE_PATCHES + HEVC_BUNDLE_PATCHES + view_area_patches()),
+        "/worker.js": (root / "worker.js").read_text(),
+        SETTINGS_SCRIPT: apply((root / "zq-settings.js").read_text(), [
+            ("native", "const NATIVE_HEVC = false;", "const NATIVE_HEVC = true;", 1),
+        ] + VIEW_SETTINGS_PATCHES),
+    }

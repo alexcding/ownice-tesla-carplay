@@ -240,12 +240,13 @@ console.log("Compressed cleanup retains focus; JPEG and explicit focus controls 
   const ka = bundle.match(/function ka\(e\)\{[\s\S]*?\}\}(?=var Vi=)/)[0];
   const au = bundle.match(/function au\(_,R,Q\)\{.*?\}\)\}/)[0];
   const bindings = bundle.match(/class:"player-box",(onMousedown:.*?)\},\[d7/)[1];
-  for (const support of ["raw", "move", "legacy"]) {
+  for (const support of ["raw", "embedded", "move", "legacy"]) {
     const listeners = {}, sent = [], captures = [];
     const on = (type, fn) => { listeners[type] = fn; };
     const window = {addEventListener: on};
+    window.top = support === "embedded" ? {} : window;
     if (support !== "legacy") window.PointerEvent = class {};
-    if (support === "raw") window.onpointerrawupdate = null;
+    if (support === "raw" || support === "embedded") window.onpointerrawupdate = null;
     const document = {documentElement: {}, body: null, addEventListener: on};
     const ctx = vm.createContext({
       window, document, URL, location: {href:"https://box/player.html"},
@@ -269,6 +270,7 @@ console.log("Compressed cleanup retains focus; JPEG and explicit focus controls 
       continue;
     }
     assert.ok(Object.values(handlers).every(h => h === null));
+    assert.equal(!!listeners.pointerrawupdate, support === "raw");
     const target = {closest: s => s === ".player-box", setPointerCapture: id => captures.push(id)};
     const fire = (type, props = {}) => listeners[type]({
       type, target, pointerId:1, pointerType:"touch", isPrimary:true, button:0, buttons:1,

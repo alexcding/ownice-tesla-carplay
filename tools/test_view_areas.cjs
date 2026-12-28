@@ -1,4 +1,4 @@
-// Run a packaged player in temporary, headless Chrome with synthetic 1080p HEVC.
+// Run a packaged player or --source in headless Chrome with synthetic HEVC.
 // Needs ws, ffmpeg/libx265, unzip, and HEVC WebCodecs. No device connection.
 const {WebSocketServer} = require("ws");
 const {createServer} = require("node:http");
@@ -8,14 +8,24 @@ const {tmpdir} = require("node:os");
 const {join} = require("node:path");
 const assert = require("node:assert/strict");
 const archive = process.argv[2];
-if (!archive) throw Error("Pass the --native-view-areas zip");
+if (!archive) throw Error("Pass the --native-view-areas zip or --source");
 const files = {};
 // The package uses the installed vendor stylesheet. Missing centering rules
 // invalidate all coordinates measured relative to the rendered picture.
 const stock = process.env.STOCK_FIRMWARE || "build/runtime/stock.zip";
 const css = "/assets/index.5ab6d5df.css";
 files[css] = execFileSync("unzip", ["-p",stock,"usr/z-loader/zjinnova/web"+css], {encoding:"utf8"});
-for (const path of ["/player.html","/assets/index.0917c25d.js","/worker.js","/zq-settings.js"]) {
+if (archive === "--source") {
+  // Exercise the strict vendor replacements entirely in memory. No update
+  // package or native toolchain is needed to iterate on the player.
+  Object.assign(files, JSON.parse(execFileSync("python3", ["-B","-c",`
+import json, sys, zipfile
+sys.path.insert(0, sys.argv[1])
+from player_patches import preview_files
+with zipfile.ZipFile(sys.argv[2]) as stock:
+    print(json.dumps(preview_files(stock)))
+`,__dirname,stock], {encoding:"utf8",maxBuffer:8*1024*1024})));
+} else for (const path of ["/player.html","/assets/index.0917c25d.js","/worker.js","/zq-settings.js"]) {
   files[path] = execFileSync("unzip", ["-p",archive,"usr/z-loader/zjinnova/web"+path],
     {encoding:"utf8",maxBuffer:8*1024*1024});
 }
@@ -23,6 +33,10 @@ for (const path of ["/player.html","/assets/index.0917c25d.js","/worker.js","/zq
 // and canvas submissions on localhost, without phone or network variability.
 const stress = process.argv.includes("--fps60");
 const recover = process.argv.includes("--recover");
+const coldSocket = process.argv.includes("--cold-socket");
+const wakeOnLayout = process.argv.includes("--wake-on-layout");
+const delayedInfo = process.argv.includes("--delayed-info");
+const stalledLayout = process.argv.includes("--stalled-layout");
 const streamHeight = recover ? 1078 : 1080;
 const frame = execFileSync("ffmpeg", ["-loglevel","error","-f","lavfi","-i","testsrc2=size=1920x"+streamHeight+":rate=60",
   "-frames:v","1","-c:v","libx265","-x265-params","log-level=error:bframes=0","-f","hevc","pipe:1"]);
@@ -36,19 +50,33 @@ async function drive() {
                                      [848,782,"Side unconfirmed"],[1920,1080,"Full submitted"],
                                      [848,782,"Side unconfirmed"]]) {
     iframe.width = width; iframe.height = height;
-    for (let i=0; i<300 && win.__zq?.areaStatus!==status; ++i) await wait(50);
+    for (let i=0; i<300 && (win.__zq?.areaStatus!==status || !win.__zq?.stats?.codec); ++i) await wait(50);
     await wait(240);
     const z = win.__zq;
     const canvas = [...win.document.querySelectorAll("canvas")].sort((a,b)=>b.clientWidth-a.clientWidth)[0];
     const rect = canvas.getBoundingClientRect();
+    // Hit-test the visible launcher before the next frame on a stalled
+    // switch. Directly dispatching to the canvas would hide clipping.
+    const bounds = z.touchBounds();
+    const x = rect.left + 79 * rect.width / bounds.w;
+    const y = rect.top + (bounds.h-80) * rect.height / bounds.h;
+    const hit = win.document.elementFromPoint(x,y);
+    const launcher = hit === canvas ? z.mapTouch(x,y) : null;
+    if (window.stalledLayout && !results.length) {
+      for (let i=0; i<80 && canvas.width!==1168; ++i) await wait(50);
+    }
     // Send slider gestures through the real listeners and vendor control
     // sender. The local receiver records the actual wire coordinates.
-    for (const [type,x] of [["pointerdown",.25],["pointermove",.5],["pointerup",.75]]) {
+    // Chrome in the scaled preview reports raw moves relative to the outer
+    // page. Neither direction should jump to those unrelated coordinates.
+    const [start,end] = width === 848 ? [.75,.25] : [.25,.75];
+    for (const [type,x] of [["pointerdown",start],["pointerrawupdate",.9],
+                            ["pointermove",.5],["pointerup",end]]) {
       canvas.dispatchEvent(new win.PointerEvent(type,{pointerId:71,pointerType:"touch",isPrimary:true,
         bubbles:true,button:0,buttons:type==="pointerup"?0:1,clientX:rect.left+rect.width*x,
         clientY:rect.top+rect.height*.7}));
     }
-    results.push({width,status:z?.areaStatus, bounds:z?.touchBounds(), kicks:z?.kicks,
+    results.push({width,status:z?.areaStatus, bounds:z?.touchBounds(), kicks:z?.kicks,launcher,backing:canvas.width,
       css:rect && [rect.width,rect.height,rect.left,rect.top], codec:z?.stats?.codec,
       input:z?.stats?.inFps, drawn:z?.stats?.fps, queue:z?.stats?.queue, resyncs:z?.stats?.resyncs,
       corners:[[0,0],[width-1,0],[0,height-1],[width-1,height-1]].map(([x,y])=>win.mapTest?.({x,y}))});
@@ -76,7 +104,7 @@ async function drive() {
   await fetch("/done",{method:"POST",body:JSON.stringify({results,selection,theme})});
 }
 const commands = [], inits = [], gestures = [], changes = [];
-let savedDpi, sideQueries=0;
+let savedDpi, sideQueries=0, firstVideo, firstInput, reopened, restarted;
 let status = "", browser, timeout, port, controls=0;
 function finish({results=[],selection=[],theme=[]}) {
   if (!browser) return;
@@ -85,11 +113,27 @@ function finish({results=[],selection=[],theme=[]}) {
   for (const s of ws.clients) s.terminate();
   server.close();
   server.closeAllConnections();
-  console.log(JSON.stringify({controls,inits,commands,selection,gestures,results}));
+  console.log(JSON.stringify({controls,inits,commands,firstInput,reopened,restarted,selection,gestures,results}));
   assert.equal(controls,1);
   assert.equal(theme[1],theme[0] ? "rgb(25, 27, 32)" : "rgb(255, 255, 255)");
   if (process.argv.includes("--dark")) assert.ok(theme[0]);
   assert.deepEqual(inits,recover ? [[1920,1080,60],[1920,1078,60]] : [[1920,1080,60]]);
+  if (coldSocket) {
+    assert.ok(reopened >= 4990 && reopened < 6000, "retry the silent video socket after the first wait");
+    assert.ok(firstInput >= reopened && firstInput - reopened < 500);
+  }
+  if (wakeOnLayout || delayedInfo) {
+    assert.ok(firstInput >= 740 && firstInput < 2500);
+    assert.equal(reopened,undefined);
+  }
+  if (recover && archive === "--source") {
+    assert.ok(reopened >= 2990 && reopened < 4500);
+    assert.ok(restarted >= 4990 && restarted < 6000);
+  }
+  if (stalledLayout) {
+    assert.ok(reopened > 1500 && reopened < 5500);
+    assert.equal(results[0].backing,1168);
+  }
   assert.deepEqual(commands,[1,0,1,0,1,0,1]);
   assert.equal(sideQueries,4);
   assert.deepEqual(changes,[140,160,120]);
@@ -102,9 +146,11 @@ function finish({results=[],selection=[],theme=[]}) {
   results.forEach((r,i)=>{
     const w = i===0 ? 1168 : 1920;
     assert.deepEqual(r.bounds,{w,h:streamHeight});
+    assert.deepEqual(r.launcher,{x:79,y:streamHeight-80});
     assert.equal(r.kicks,Number(recover));
     const y = Math.round(streamHeight*.7);
-    assert.deepEqual(gestures.slice(i*4,i*4+4),[[w/4,y,1],[w/2,y,1],[w*3/4,y,1],[w*3/4,y,0]]);
+    const [start,end] = r.width === 848 ? [w*3/4,w/4] : [w/4,w*3/4];
+    assert.deepEqual(gestures.slice(i*4,i*4+4),[[start,y,1],[w/2,y,1],[end,y,1],[end,y,0]]);
     for (const [j,p] of r.corners.entries()) {
       assert.ok(Math.abs(p.x-(j%2?w:0))<=3 && Math.abs(p.y-(j>=2?streamHeight:0))<=3);
     }
@@ -135,18 +181,25 @@ const server=createServer((req,res)=>{
   }
   res.setHeader("Content-Type",path.endsWith(".js")?"text/javascript":path===css?"text/css":"text/html");
   if (path==="/") return res.end('<iframe width="848" height="782" src="/player.html"></iframe>'+
-    '<script>const wait='+wait+';window.onload='+drive+';</script>');
+    '<script>window.stalledLayout='+stalledLayout+';const wait='+wait+';window.onload='+drive+';</script>');
   if (!Object.hasOwn(files,path)) {res.writeHead(404);return res.end();}
   res.end(files[path]);
 });
 const ws=new WebSocketServer({server});
 ws.on("connection",(s,req)=>{
   if (req.url.startsWith("/video")) {
+    if (firstVideo == null) firstVideo = performance.now();
+    else reopened ??= Math.round(performance.now()-firstVideo);
     const interval=stress?1000/60:100;
     let next=performance.now(), timer;
     function sendFrame() {
       if (s.readyState!==1) return;
-      if (!recover || inits.at(-1)?.[1] === streamHeight) s.send(frame);
+      if ((!coldSocket || reopened) && (!recover || inits.at(-1)?.[1] === streamHeight) &&
+          (!(wakeOnLayout || delayedInfo) || commands.length)
+          && !(stalledLayout && commands.length===1 && !reopened)) {
+        firstInput ??= Math.round(performance.now()-firstVideo);
+        s.send(frame);
+      }
       next=Math.max(next+interval,performance.now());
       timer=setTimeout(sendFrame,next-performance.now());
     }
@@ -155,15 +208,19 @@ ws.on("connection",(s,req)=>{
   }
   if (!req.url.startsWith("/control")) return;
   controls++;
-  s.send(JSON.stringify({message_id:11,session_state:4,phone_type:5}));
+  const session = state=>s.send(JSON.stringify({message_id:11,session_state:state,phone_type:5}));
+  const info = height=>s.send(JSON.stringify({message_id:14,width:1920,height,content_width:1920,content_height:height}));
+  if (coldSocket) { session(3); setTimeout(()=>session(4),150); }
+  else session(4);
   s.on("message",data=>{
     const m=JSON.parse(data);
     if (m.message_id===2) {
       inits.push([m.width,m.height,m.fps]);
       if (recover && inits.length === 2) {
+        restarted = Math.round(performance.now()-firstVideo);
         for (const state of [6,4]) s.send(JSON.stringify({message_id:11,session_state:state,phone_type:5}));
       }
-      s.send(JSON.stringify({message_id:14,width:1920,height:m.height,content_width:1920,content_height:m.height}));
+      if (!delayedInfo) info(m.height);
     }
     const word=m.video_focus_request;
     if (m.is_touch_down!=null) gestures.push([m.touch_x,m.touch_y,m.is_touch_down]);
@@ -173,6 +230,11 @@ ws.on("connection",(s,req)=>{
     }
     if (m.message_id===5 && word>>>24===0x5a) {
       const index=word>>8&1;
+      // Before recovery, native submission succeeds but no picture follows.
+      if (recover && inits.length===1) {
+        status=word.toString(16)+" 0000000"+index+" 00000000";
+        return;
+      }
       if (word & 0x800000) {
         // The first three reads only see full width during the transition.
         const side=commands.length===1 && ++sideQueries>=4;
@@ -180,6 +242,7 @@ ws.on("connection",(s,req)=>{
         return;
       }
       commands.push(index);
+      if (delayedInfo && commands.length===1) info(streamHeight);
       // Fifth transition sees a stale report. Seventh succeeds locally but
       // receives no matching video configuration. Neither should clip.
       if (commands.length!==5) status=word.toString(16)+" 0000000"+index+" "+(commands.length===3?"fffffffe":"00000000");

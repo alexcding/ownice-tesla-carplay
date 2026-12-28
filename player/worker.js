@@ -72,7 +72,6 @@ let lastProgress = 0; // last time the decoder consumed input or produced output
 let decoderReady = false; // the current decoder has consumed input (configure is done)
 let retryTimer = 0;
 let lastRenderNote = -Infinity;
-let renderSince = -1; // first frame drawn since the last reset
 
 let socket = null; // video WebSocket, when the page lets the worker own it
 let socketId = 0; // the page's id for it
@@ -292,14 +291,10 @@ function draw(source, w, h) {
   }
   ctx.drawImage(source, 0, 0, cw, ch, 0, 0, cw, ch);
   stats.shown++;
-  // The page only needs to know frames are arriving (it flips a "playing"
-  // flag), so spare its main thread a task per frame.
+  // The page remembers early paints until STARTED. Notify immediately
+  // after each reset, then spare the main thread a task per frame.
   const now = performance.now();
-  // Note every frame for the first second after a reset: the page ignores
-  // notes until its session reaches STARTED, and a still screen may not send
-  // another frame for a while.
-  if (now - renderSince < 1000 || now - lastRenderNote >= RENDER_NOTE_INTERVAL) {
-    if (renderSince < 0) renderSince = now;
+  if (now - lastRenderNote >= RENDER_NOTE_INTERVAL) {
     lastRenderNote = now;
     self.postMessage({id: "render", generation: renderGeneration, sock: socketId});
   }
@@ -433,7 +428,6 @@ function closeDecoder() {
   softSince = 0;
   decoderReady = false;
   lastRenderNote = -Infinity; // tell the page as soon as the picture is back
-  renderSince = -1;
   clearTimeout(retryTimer); // a reset or newer resync supersedes a pending retry
   retryTimer = 0;
   waitingForKeyFrame = true;
@@ -862,6 +856,14 @@ self.addEventListener("message", ({data: msg}) => {
       // The page may have been busy while a frame was already arriving.
       if (msg.sock === socketId && socket?.readyState === WebSocket.OPEN &&
           performance.now() - lastData > 3000) resync("silent socket after session change");
+      break;
+    case "RetryLayout":
+      // A still screen with the requested geometry needs no further work.
+      // Only reopen when a confirmed switch has yet to produce a new frame.
+      if (msg.generation === renderGeneration && msg.sock === socketId &&
+          socket?.readyState === WebSocket.OPEN && canvas && frameDimen.w === msg.w &&
+          frameDimen.h === msg.h && (canvas.width !== msg.w || canvas.height !== msg.h) &&
+          performance.now() - lastData >= 1200) resync("no video after layout change");
       break;
     case "UpdateFrame":
       flushBurst();

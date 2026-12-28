@@ -308,7 +308,77 @@ USB installation from oc15 to oc20 was verified on one adapter by build ID
 and byte comparison of the served player files. USB rollback remains untested.
 Keep USB power connected throughout installation and verification.
 
+### Install and verify over USB
+
+Use one authorized adapter, a data cable and Android Platform Tools.
+The Mac can stay on its usual Wi-Fi. Start with read-only checks from the
+repository root. Substitute the path to your existing package.
+
+```sh
+adb devices
+tools/flash.sh --usb status
+unzip -p build/fast-carplay.zip usr/z-loader/zq-build
+```
+
+Keep a known-good full package for recovery. After confirming the target
+and build, run the installer once.
+
+```sh
+tools/flash.sh --usb update build/fast-carplay.zip
+tools/flash.sh --usb status
+```
+
+Wait for installation to finish. Compare the complete `oc28+<hash>` identity
+with the package above. Multiple builds share the same version. If the
+upload disconnects or times out, check status again before retrying or
+removing power. A successful upload alone does not activate boot scripts.
+
+After a verified install, power-cycle the adapter or request a reboot using
+the vendor API. This interrupts CarPlay and Wi-Fi. The following optional
+command uses a temporary USB forward and sends one reboot request.
+
+```sh
+(
+  set -eu
+  transport=$(adb -d get-devpath)
+  case "$transport" in usb:*) ;; *) exit 1 ;; esac
+  port=$(adb -s "$transport" forward tcp:0 tcp:80)
+  trap 'adb -s "$transport" forward --remove "tcp:$port" || true' EXIT
+  curl -fsS --noproxy '*' --max-time 5 \
+    --connect-to "3.3.3.3:80:127.0.0.1:$port" http://3.3.3.3/cgi-bin/doreboot.cgi
+)
+```
+
+An empty response or a disappearing USB connection can occur during
+reboot. Once ADB returns, run `tools/flash.sh --usb status` again and check
+the reported build, native status and live video. The installed build ID
+alone cannot prove which receiver is running. To revert a custom build,
+use `--usb update` with the previous matching full package and reboot.
+See the [USB reboot observations](docs/DEVICE_REFERENCE.md#wi-fi-radio-static-firmware-2911).
+
 ## Development
+
+### Chrome debug page
+
+Join the adapter's Wi-Fi with the iPhone paired. For the oc28 receiver
+with native view areas, start the local web server from the repo root.
+It reads the original 2.9.11 archive and patches the browser files in
+memory. No firmware build or installation is required.
+
+```sh
+python3 -B -I tools/guest/web.py build/runtime/stock.zip --source --wifi
+```
+
+Open [the Chrome layout preview](http://127.0.0.1:19117/layouts.html).
+Use **Side window** and **Fullscreen 16:9** to resize one live player.
+The blue overlay shows session changes, first video and draw times, frame
+spacing, decoder queue and black-frame samples. Touches control the phone.
+Keep just one player open. Restart the server after edits and reload Chrome.
+For a free-resizing window use [the timing page](http://127.0.0.1:19117/player.html?timing)
+instead. See the [preview guide](tools/guest/README.md) for packaged USB
+and Wi-Fi previews, simulator checks and measurement limits.
+
+### HTTPS development proxy
 
 Test player changes against a live adapter without flashing. A local HTTPS proxy serves
 the patched player and `player/*.js` from disk:
@@ -327,7 +397,8 @@ open -na "Google Chrome" --args --user-data-dir=/tmp/zbox-chrome --no-proxy-serv
 | Script | Purpose |
 |---|---|
 | `tools/build_patch.py` | build update / native / restore packages |
-| `tools/flash.sh` | `status`, `update [zip]`, `rollback [zip]` over the web UI |
+| `tools/flash.sh` | `status`, `update [zip]`, `rollback [zip]` over Wi-Fi or `--usb` |
+| `tools/guest/web.py` | Chrome debug page, layout controls and timing overlay |
 | `tools/dev_player.py` | live HTTPS proxy for player development |
 | `tools/box_info.sh` | read-only status: version, channel, Wi-Fi, certificate expiry |
 | `player/worker.js` | video worker: WebCodecs H.264/HEVC, JPEG fallback, socket, recovery |

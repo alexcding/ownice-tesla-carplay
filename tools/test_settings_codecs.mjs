@@ -178,6 +178,7 @@ async function recoveryPage(vmode, store = {}, player = source) {
   }
   connect();
   return {window, resizes, listeners, store, connect, retries, reopens, paint: () => { sock.zqPainted = true; },
+    layoutAccepted: () => { sock.zqLayoutAccepted = true; },
     note: (ev, needsKey, generation) => window.__zq.onWorkerSocket({sock: id, ev, needsKey, generation}),
     reset: () => { sock.worker.zqGeneration = (sock.worker.zqGeneration ?? 0) + 1; },
     session: (state, phone = 5) => ctrl({message_id: 11, session_state: state, phone_type: phone}),
@@ -238,6 +239,7 @@ print(apply(sys.stdin.read(), VIEW_SETTINGS_PATCHES))
   resize(1440,920); layout.tick(200);
   resize(848,782); layout.tick(1400);
   assert.deepEqual(changes, []); // still waiting for paint
+  layout.paint();
   ready = true;
   layout.tick(250);
   assert.deepEqual(changes, [{w:848,h:782}]);
@@ -436,17 +438,61 @@ print(apply(sys.stdin.read(), VIEW_SETTINGS_PATCHES))
   assert.deepEqual(p.reopens, [4500]);
   console.log("A reused silent connection gets one video-only retry before changing INIT.");
 }
-for (const outcome of ["picture","silent","new session"]) {
+for (const accepted of [false,true]) for (const outcome of ["picture","silent","new session","slow handshake"]) {
   const p = await recoveryPage(2);
-  p.session(4); p.tick(750); p.tick(1500); p.tick(2749);
+  const retryAt = accepted ? 3000 : 5000;
+  p.session(4); p.tick(750);
+  if (accepted) p.layoutAccepted();
+  p.tick(1500); p.tick(retryAt-2251);
   assert.deepEqual(p.reopens, []);
-  p.tick(1); p.connect();
-  assert.deepEqual(p.reopens, [5000]);
+  p.tick(1);
+  assert.deepEqual(p.reopens, [retryAt]);
+  if (outcome === "slow handshake") { p.note("close"); p.tick(2000); }
+  p.connect();
   if (outcome === "new session") { p.session(6); p.session(4); }
-  p.tick(750); p.tick(1500); p.tick(249);
+  const grace = accepted && outcome !== "slow handshake" ? 2000 : 1250;
+  p.tick(750); p.tick(grace-751);
   assert.deepEqual(p.resizes, []);
   if (outcome === "picture") { p.note("frame"); p.paint(); }
   p.tick(1);
-  assert.equal(p.resizes.length, outcome === "silent" ? 1 : 0);
-  assert.deepEqual(p.reopens, [5000]);
+  assert.equal(p.resizes.length, ["silent","slow handshake"].includes(outcome) ? 1 : 0);
+  assert.deepEqual(p.reopens, [retryAt]);
 }
+for (const condition of ["cold", "input", "paint"]) {
+  const p = await recoveryPage(2);
+  if (condition === "cold") p.session(3);
+  p.session(4);
+  p.tick(750);
+  p.layoutAccepted();
+  p.tick(1500);
+  if (condition === "input") p.note("frame",true);
+  if (condition === "paint") p.paint();
+  p.tick(750);
+  assert.deepEqual(p.reopens, [], condition);
+  p.tick(1700);
+  p.note("frame"); p.paint(); p.tick(10000);
+  assert.deepEqual(p.resizes, [], condition);
+}
+console.log("An active session can retry video early after a layout reply. Cold starts and late frames keep their socket.");
+for (const outcome of ["picture", "silent", "late frame", "no layout"]) {
+  const p = await recoveryPage(2);
+  p.session(3); p.tick(3500); p.session(4);
+  p.tick(750);
+  if (outcome !== "no layout") p.layoutAccepted();
+  p.tick(1500); p.tick(2749);
+  assert.deepEqual(p.reopens, []);
+  if (outcome === "late frame") p.note("frame");
+  p.tick(1);
+  if (outcome === "late frame" || outcome === "no layout") {
+    assert.deepEqual(p.reopens, []);
+    assert.equal(p.resizes.length, Number(outcome === "no layout"));
+    continue;
+  }
+  assert.deepEqual(p.reopens, [8500]);
+  p.connect(); p.tick(750); p.tick(499);
+  assert.deepEqual(p.resizes, []);
+  if (outcome === "picture") { p.note("frame"); p.paint(); }
+  p.tick(1);
+  assert.equal(p.resizes.length, Number(outcome === "silent"));
+}
+console.log("Cold CarPlay waits five seconds after STARTED before trying one video-only recovery on an acknowledged layout.");

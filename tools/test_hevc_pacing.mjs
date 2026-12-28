@@ -37,6 +37,13 @@ function run(input, {reset, queued=false, smooth=false, resetId="ResetRenderer"}
   return {drawn,context,listener,notes};
 }
 const series=Array.from({length:360},(_,i)=>i*1000/60);
+const startup = run(series.slice(0,60));
+assert.equal(startup.drawn.length,60);
+const renders = notes => notes.filter(n=>n.id==="render").map(n=>n.generation);
+assert.deepEqual(renders(startup.notes), [0,0,0,0]);
+// The first frame after a reset still wakes the page immediately, even
+// inside the throttle interval and with no subsequent video.
+assert.deepEqual(renders(run([0,20],{reset:0}).notes), [0,7]);
 for(const times of [series,[0,33,66,99,600,800], [0,1,2,4,5,300]]) {
   const {drawn}=run(times,{queued:times.length===6});
   assert.deepEqual(drawn.map(d=>d[1]),times);
@@ -71,6 +78,26 @@ retry(2);
 assert.ok(!notes.some(m=>m.id==="resync"));
 retry(3);
 assert.equal(notes.filter(m=>m.id==="resync").length,1);
+
+{
+  const test = run([10000]);
+  vm.runInContext("socketId=4;socket={readyState:1};lastData=9900;canvas.width=1920;canvas.height=1080",test.context);
+  test.listener({data:{id:"UpdateFrame",w:1168,h:1080}});
+  const check = overrides=>test.listener({data:{
+    id:"RetryLayout", generation:0, sock:4, w:1168, h:1080, ...overrides,
+  }});
+  check(); // recent input
+  vm.runInContext("lastData=0",test.context);
+  check({generation:1});
+  check({sock:3});
+  check({w:1920});
+  vm.runInContext("canvas.width=1168",test.context);
+  check(); // correct size, still picture
+  assert.ok(!test.notes.some(m=>m.id==="resync"));
+  vm.runInContext("canvas.width=1920",test.context);
+  check();
+  assert.equal(test.notes.filter(m=>m.id==="resync").length,1);
+}
 
 // A full 64-bit timestamp must retain small deltas across a low-word wrap.
 const picture = Buffer.from([0,0,0,1,2,1,0x80]);

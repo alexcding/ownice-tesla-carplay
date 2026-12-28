@@ -1,20 +1,20 @@
 // Included only in the experimental paired player/receiver build.
 // A successful status means that the receiver submitted the request.
 // It does not prove which rectangle iOS drew.
-function createViewAreas({ready, send, refresh, report}) {
+function createViewAreas({ready, send, submitted, refresh, report}) {
   let timer, generation = 0, current = null, requested = null;
   let counter = Math.floor(Math.random() * 16384);
-  let source = false;
-  const valid = id => generation === id && source && ready() && !document.hidden;
+  let source = "waiting";
+  const valid = id => generation === id && ready() && !document.hidden;
   function reset() {
     clearTimeout(timer);
     generation++;
     current = requested = null;
-    source = false;
+    source = "waiting";
     report("");
   }
   function schedule(width, height) {
-    if (!source || width < 320 || height < 240) return;
+    if (source === "waiting" || source === "unsupported" || width < 320 || height < 240) return;
     const index = width / height < 1.4 ? 1 : 0;
     if (requested === index) return;
     clearTimeout(timer);
@@ -24,7 +24,7 @@ function createViewAreas({ready, send, refresh, report}) {
     // transient loss of readiness may interrupt polling after submission.
     if (index === 0 && current === 1) {
       current = null;
-      refresh(false);
+      if (source === "attached") refresh(false);
     }
     const deadline = performance.now() + 12000;
     function unconfirmed(message) {
@@ -60,6 +60,9 @@ function createViewAreas({ready, send, refresh, report}) {
           if (!/^[0-9a-f]{8} [0-9a-f]{8} [0-9a-f]{8}$/.test(line)) continue;
           const [token, area, code] = line.split(" ").map(x => parseInt(x, 16));
           if (token !== word || area !== index) continue;
+          // Submission proves a control round trip, even when the iPhone
+          // never sends a new VideoConfig. It cannot authorize a crop.
+          if (!(word & 0x800000) && code === 0) submitted();
           // The receiver can queue a command that iOS ignores. Only crop
           // after the native VideoConfig reader reports the side rectangle.
           if (index && !(word & 0x800000) && code === 0) {
@@ -78,7 +81,7 @@ function createViewAreas({ready, send, refresh, report}) {
           }
           current = index;
           report(index ? "Side confirmed" : "Full submitted");
-          refresh();
+          if (source === "attached") refresh();
           return;
         } catch { /* bounded retry on missing/late status */ }
       }
@@ -88,11 +91,22 @@ function createViewAreas({ready, send, refresh, report}) {
   }
   return {
     reset, schedule,
-    attach(w, h, width, height) {
-      if (w !== 1920 || (h !== 1080 && h !== 1078)) { reset(); return; }
-      source = true;
+    // UPDATE_INFO may itself be waiting for the first picture. Request
+    // the intended view once, but leave geometry alone until attach().
+    wake(width, height) {
+      if (source !== "waiting") return;
+      source = "pending";
       schedule(width, height);
     },
-    width(w) { return source && current === 1 ? 1168 : w; }
+    attach(w, h, width, height) {
+      if (w !== 1920 || (h !== 1080 && h !== 1078)) {
+        reset();
+        source = "unsupported";
+        return;
+      }
+      source = "attached";
+      schedule(width, height);
+    },
+    width(w) { return source === "attached" && current === 1 ? 1168 : w; }
   };
 }

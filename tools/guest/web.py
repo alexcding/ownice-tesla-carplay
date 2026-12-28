@@ -1,11 +1,20 @@
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 import zipfile,mimetypes,sys,subprocess
 from pathlib import Path
-stock,patch = map(zipfile.ZipFile,sys.argv[1:3])
+stock = zipfile.ZipFile(sys.argv[1])
+source = sys.argv[2] == "--source"
+patch = None if source else zipfile.ZipFile(sys.argv[2])
 simulation = sys.argv[3:] == ["--simulate"]
 usb = sys.argv[3:] == ['--usb']
 wifi = sys.argv[3:] == ["--wifi"]
 port = 19116 if wifi else 19115 if usb else 19114 if simulation else 19113
+if source:
+    if not wifi:
+        raise SystemExit("Use --source --wifi with the paired native receiver")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from player_patches import preview_files
+    preview = preview_files(stock)
+    port = 19117
 control = 19002 if usb else 9112 if simulation else 19112
 def replace_once(data, old, new):
     if data.count(old) != 1:
@@ -57,7 +66,11 @@ class Handler(BaseHTTPRequestHandler):
         name='usr/z-loader/zjinnova/web'+path
         if '..' in path or not path.startswith(('/offline/offline.html','/player.html','/assets/','/images/','/worker.js','/zq-settings.js','/favicon.ico','/DIN_Condensed_Bold.ttf')):
             return self.send_error(404)
-        try: data=(patch if name in patch.namelist() else stock).read(name)
+        try:
+            if source and path in preview:
+                data = preview[path].encode()
+            else:
+                data = (patch if patch and name in patch.namelist() else stock).read(name)
         except KeyError: return self.send_error(404)
         if wifi and path == '/assets/index.0917c25d.js':
             data=replace_once(data,b'st=window.location.protocol==="https:"',b'st=window.isSecureContext')

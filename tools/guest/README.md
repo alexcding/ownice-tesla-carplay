@@ -1,5 +1,31 @@
 # Local receiver and first-frame tests
 
+## Preview the paired browser source without packaging
+
+With a matching view-area receiver installed and the Mac on the adapter's
+Wi-Fi, run `python3 -I tools/guest/web.py build/runtime/stock.zip --source --wifi`.
+Open [the local preview](http://127.0.0.1:19117/layouts.html) in Chrome.
+Keep only one live player open. A second preview can leave the first
+showing an old frame while its control socket still works. Restart the
+server after source changes. The server patches the page in memory and
+uses the installed receiver for live video and touch.
+
+For the simulated receiver, run `node tools/test_view_areas.cjs --source`
+with one of `--stalled-layout`, `--wake-on-layout`, `--delayed-info`, `--cold-socket`, `--recover`
+or `--fps60`. The cold socket fixture reports STARTING before STARTED,
+acknowledges the layout and returns video only on the second video socket.
+It checks that the player sends just one INIT. The recovery fixture starts
+in STARTED and stays silent until the player requests a different size.
+The delayed-info fixture holds back both UPDATE_INFO and video until the
+player requests a layout. These tests require Chrome, the Node ws module, ffmpeg with libx265, unzip
+and the stock archive. They use loopback sockets only.
+
+In the scaled preview, the player uses `pointermove` because Chrome can
+report raw moves relative to the outer window. To check a physical drag,
+pause a track and move the progress thumb slightly in each direction.
+Check the first movement and release in both layouts. Direct navigation
+to the player still uses `pointerrawupdate` when available.
+
 ## Run the receiver
 
 On Apple silicon with Homebrew QEMU, Python 3 and OpenSSL, use the pinned

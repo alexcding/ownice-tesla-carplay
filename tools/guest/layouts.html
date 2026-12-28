@@ -41,7 +41,8 @@ setInterval(()=>{
   const stream=active?canvas.width+"×"+canvas.height:"waiting";
   const time=start==null?0:Math.round(performance.now()-start);
   const area=player.contentWindow.__zq?.areaStatus || "";
-  const expected=area && w==="848" ? "1168×1080" : target;
+  const sourceHeight=player.contentWindow.__zq?.touchBounds()?.h || 1080;
+  const expected=(area && w==="848" ? 1168 : 1920)+"×"+sourceHeight;
   const fallback=/unconfirmed|unsent|rejected/.test(area);
   if(start!=null && stream===expected && active)elapsed??=time;
   statusLine.textContent="Window "+target+"  ·  Canvas "+stream+(area?"  ·  "+area:"")+

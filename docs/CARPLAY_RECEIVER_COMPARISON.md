@@ -137,3 +137,54 @@ the previous package.
 
 To revert, reinstall the archived full `2.9.11-oc28+4a7bc9412755` package
 over USB and reboot. This restores both the matching native and browser files.
+
+### Browser source trial against +21d3c70a3bc7
+
+The local paired player can send the intended view request after the first
+focus retry, even while waiting for UPDATE_INFO on the paired display. A matching
+submission report allows the existing-session video socket retry at 3 s.
+A side crop needs both supported UPDATE_INFO dimensions and VideoConfig confirmation. The player still gives
+the stream at least 5 s before requesting a session restart.
+
+- In the [local Chrome tests](../tools/guest/README.md#preview-the-paired-browser-source-without-packaging),
+  the source waiting for a layout request sent video at 1.00 s. The
+  completely silent fixture reopened video at 3.207 s and requested the
+  size change at 5.207 s. That fixture returns video immediately after INIT.
+  It excludes the real phone's reconnection time.
+- Mac Chrome on Wi-Fi drew a warm picture at 534 ms. In a separate test,
+  the local preview suppressed 37 initial video messages until the layout
+  reply. HEVC drew at 1.753 s without a restart. This simulated a missed
+  start. The original 22.8 s live silence has yet to be retested from boot.
+- With concurrent previews, the visible tab reported Side confirmed but
+  retained a 1920-wide canvas with no incoming frames. The new player
+  aligns the visible crop with touch immediately. A stale canvas with no
+  recent input gets one video-only retry after 1.5 s. The stalled fixture
+  recovered at 2.573 s without restarting the phone.
+- With one live Chrome tab, the lower-left control switched between the
+  app grid and dashboard in the side window, fullscreen and back in the
+  side window. The canvas expanded in 50 ms and returned in 1468 ms.
+  The overlay recorded zero black runs and zero resyncs. These measurements
+  apply to the Mac preview. No new package was installed for this trial.
+- A cold start that reports STARTING before STARTED used to skip the
+  video-only retry. When the receiver acknowledges the layout and two
+  picture requests yield no input, the player now tries one replacement
+  video socket after five seconds. The `--cold-socket` fixture sent its
+  first video at 5.211 s from the initial video connection, with one INIT.
+  If the new connection also stays silent, this adds at least 1.25 s
+  before a phone restart. A slow socket handshake can extend that delay.
+- The worker now tells the page about the first draw after each reset,
+  then at most once every 250 ms. In the virtual 60 Hz test, the first
+  second produced four render notifications and 60 draws. Chrome's
+  `--fps60` fixture sampled 59–60 draws/s, zero queued frames and zero
+  resyncs. These tests measure canvas submissions, not panel refresh.
+- In the scaled Chrome preview a manual drag began at x=582 and the
+  first raw move mapped to x=883. Using iframe-relative pointer moves
+  fixed the jump in the owner's retest. The direct player retains raw
+  input. Both layouts have simulated slider and launcher checks.
+- A later live reload began in STARTED and took 22.619 s to show video,
+  including 14.760 s from END to draw. No layout status reads appeared
+  in the preview log until video returned. A separate warm reload drew
+  at 417 ms. Neither run isolated the cause. The player can now ask for
+  the intended view before UPDATE_INFO. The delayed-info fixture withheld
+  both that message and video until the request, then sent video at 1.100 s
+  without a phone restart. Real silent-session recovery remains unverified.

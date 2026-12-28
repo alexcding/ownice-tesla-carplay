@@ -206,7 +206,7 @@ function finish() {
     }
     if (r.name === "silent") {
       const wait = r.kicks[0] - r.open;
-      assert.ok(baseline ? wait >= 7999 && wait < 10500 : wait >= 7499 && wait < 8400, "unexpected recovery delay " + wait);
+      assert.ok(baseline ? wait >= 7999 && wait < 10500 : wait >= 6249 && wait < 7250, "unexpected recovery delay " + wait);
     }
   }
 }

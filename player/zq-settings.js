@@ -106,6 +106,7 @@
                   current.receivedVideo = false;
                   current.needsKey = false;
                   current.zqPainted = false;
+                  current.zqLayoutAccepted = false;
                   current.retries = 0;
                 }
               }
@@ -200,7 +201,10 @@
   // One pointer owns the entire gesture. Keep the vendor mouse/touch handlers
   // only on older browsers. Never wait for an animation frame to send input.
   const rawTouch = typeof window.PointerEvent === "function";
-  const MOVE_EVENT = "onpointerrawupdate" in window ? "pointerrawupdate" : "pointermove";
+  // Chrome can report raw motion in outer-window coordinates inside a
+  // scaled iframe. Keep drag, down and up in the same player viewport.
+  const MOVE_EVENT = window.top === window && "onpointerrawupdate" in window
+    ? "pointerrawupdate" : "pointermove";
   const touchStats = {event: rawTouch ? MOVE_EVENT : "touchmove", moves: 0, sent: 0, delay: 0, since: 0};
   // Touch-to-frame: from a touch-down to the first video frame after a still
   // screen (worker "wake" note). The phone round trip, without decode/display.
@@ -447,11 +451,41 @@
   // Touch clamp bounds (patched bundle ka()): the stream the bundle itself
   // derives from UPDATE_INFO (streamFrame), else the size this page requested.
   let touchSize = null;
+  let layoutTimer;
   function streamFrame(w, h) {
     if (w > 0 && h > 0) {
       // A delayed view-area acknowledgement can change the mapping after
       // pointerdown. End the old drag at its last valid phone coordinate.
-      if (touchSize && (w !== touchSize.w || h !== touchSize.h)) release();
+      const changed = touchSize && (w !== touchSize.w || h !== touchSize.h);
+      if (changed) release();
+      if (window.__zq.pairedViews) {
+        // The worker cannot resize its backing store until the next draw.
+        // Clip the old frame at its original scale now, so CSS centering
+        // and the touch transform use the same left edge even on a still.
+        const canvas = document.querySelector?.(".player-box canvas");
+        const paired = ctrl.phone === 5 && (w === 1920 || w === 1168) && (h === 1080 || h === 1078);
+        if (canvas) {
+          if (paired) {
+            canvas.dataset.zqWidth = String(w);
+            canvas.dataset.zqHeight = String(h);
+          } else {
+            delete canvas.dataset.zqWidth;
+            delete canvas.dataset.zqHeight;
+          }
+        }
+        if (changed) {
+          clearTimeout(layoutTimer);
+          const sock = sockets.get(nextSocket);
+          if (paired && sock?.zqPainted) {
+            const session = ctrl.starts, generation = sock.worker.zqGeneration;
+            layoutTimer = setTimeout(() => {
+              if (document.hidden || ctrl.state !== 4 || ctrl.phone !== 5 || session !== ctrl.starts ||
+                  sockets.get(nextSocket) !== sock || !sock.zqPainted || sock.readyState !== 1) return;
+              sock.worker.postMessage({id:"RetryLayout", sock:sock.zqSock, generation, w, h});
+            }, 1500);
+          }
+        }
+      }
       touchSize = {w, h};
     }
   }
@@ -501,12 +535,14 @@
   // session, which recovers. A healthy reload took ~4 s. Allow 5 s for
   // the first connection and retain the full 8 s after a restart or resync.
   const FIRST_VIDEO_WAIT = 5000;
+  const LAYOUT_RETRY_WAIT = 3000;
+  const REOPEN_GRACE = 1250;
   const RECONNECT_WAIT = 8000;
   const KICK_INTERVAL = 20000;
   const KICK_LIMIT = 2;
   let lastKick = -Infinity;
   let retriedSession = 0;
-  let initialRetryAt = null;
+  let initialDeadline = null;
   setInterval(() => {
     if (!window.__zq.carPlayLayout || ctrl.state !== 4) return;
     checkLayout();
@@ -531,23 +567,29 @@
       window.__zq.pictureRequests++;
     }
     if (sock.receivedVideo) return;
-    // Opening the browser on an already running phone can also produce
-    // an open but silent socket. Preserve the full initial grace period.
+    // On an existing session a matched layout reply tells us the receiver
+    // has handled the control request. Try the video socket inside the first
+    // five seconds, without advancing the deadline for restarting the phone.
+    // On cold starts allow the full wait for phone setup. If the receiver
+    // answered the layout request, try just the video connection before
+    // paying for a second phone negotiation.
     const first = ctrl.starts === 1 && nextSocket === 1 && !window.__zq.kicks;
     const attached = first && sessionHistory.length === 1;
-    if ((sock.previousPicture || attached) && sock.retries >= 2 &&
-        elapsed >= (attached ? FIRST_VIDEO_WAIT : 4500) &&
+    const retryWait = attached && sock.zqLayoutAccepted ? LAYOUT_RETRY_WAIT : FIRST_VIDEO_WAIT;
+    if ((sock.previousPicture || attached || (first && sock.zqLayoutAccepted)) && sock.retries >= 2 &&
+        elapsed >= (first ? retryWait : 4500) &&
         ctrl.phone === 5 && retriedSession !== ctrl.starts) {
       retriedSession = ctrl.starts;
-      if (attached) initialRetryAt = now;
+      if (first) initialDeadline = Math.max(now - elapsed + FIRST_VIDEO_WAIT, now + REOPEN_GRACE);
       sock.worker.postMessage({id: "RetryVideo", sock: nextSocket});
       return;
     }
     // An old socket can survive a phone restart. Give both the running
     // session and the open socket the full wait before changing INIT size.
-    if (initialRetryAt != null && ctrl.starts === 1 && nextSocket <= 2 && !window.__zq.kicks) {
-      // Limit the extra cost if the phone really needs a restart.
-      if (now - initialRetryAt < 2500 || elapsed < 1000) return;
+    if (initialDeadline != null && ctrl.starts === 1 && nextSocket <= 2 && !window.__zq.kicks) {
+      // Give the replacement socket time for its first retry even after a
+      // slow handshake. Never carry this deadline across a phone restart.
+      if (now < initialDeadline || elapsed < REOPEN_GRACE) return;
     } else if (elapsed < (first ? FIRST_VIDEO_WAIT : RECONNECT_WAIT)) return;
     if (window.__zq.kicks >= KICK_LIMIT || now - lastKick < KICK_INTERVAL) return;
     lastKick = now;
@@ -563,6 +605,11 @@
   });
 
   const CSS = `
+    .player-box canvas[data-zq-width]{object-fit:none;object-position:left top}
+    .player-box canvas[data-zq-width="1168"]{width:1168px}
+    .player-box canvas[data-zq-width="1920"]{width:1920px}
+    .player-box canvas[data-zq-height="1080"]{height:1080px}
+    .player-box canvas[data-zq-height="1078"]{height:1078px}
     /* CarPlay gets every touch: no browser pan/zoom gesture detection on the player */
     .player-box{touch-action:none;user-select:none;-webkit-user-select:none}
     /* match the vendor toolbar buttons (.settings-btn / .refresh-btn): a 30px icon on a gray pill */
