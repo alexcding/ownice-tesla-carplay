@@ -123,7 +123,9 @@ async function drive() {
   const apply = legacy || doc.querySelector("#zq-panel .apply");
   const panelCheck = [apply.textContent,doc.querySelectorAll("#zq-panel .apply").length,
     [...doc.querySelectorAll("#zq-panel button")].some(b=>b.textContent==="30")];
-  for (const choice of ["140","160","120"]) {
+  // The adapter accepts 160 but loses its confirmations. Re-selecting
+  // the previously confirmed 140 must send another command before reload.
+  for (const choice of ["140","160","140","120"]) {
     [...dpi.querySelectorAll(".row button")].find(b=>b.textContent===choice).click();
     apply.click();
     if (!legacy) apply.click(); // ignore double taps during adapter confirmation
@@ -195,14 +197,15 @@ function finish({results=[],selection=[],theme=[],panelCheck=[],stages,moving,id
   }
   assert.deepEqual(commands,[1,0,1,0,1,0,1]);
   assert.equal(sideQueries,4);
-  assert.deepEqual(changes,[140,160,120]);
+  assert.deepEqual(changes,[140,160,140,120]);
   assert.equal(selection[0],"120");
   assert.match(selection[1][1],/Saved 140/);
   assert.match(selection[2][1],/confirm/);
-  assert.match(selection[3][1],/Saved 120/);
+  assert.match(selection[3][1],/Saved 140/);
+  assert.match(selection[4][1],/Saved 120/);
   if (unified) {
-    assert.deepEqual(panelCheck,["Save all & reload",1,false,3,60]);
-    assert.deepEqual(selection.slice(1).map(s=>s[2]),[1,1,2]);
+    assert.deepEqual(panelCheck,["Save all & reload",1,false,4,60]);
+    assert.deepEqual(selection.slice(1).map(s=>s[2]),[1,1,2,3]);
   }
   assert.deepEqual(results.map(r=>r.status),["Side confirmed","Full submitted","Side rejected -2","Full submitted",
     "Side unconfirmed","Full submitted","Side unconfirmed"]);
@@ -249,6 +252,7 @@ const server=createServer((req,res)=>{
   // healthy control socket during the longer recovery test.
   if (path==="/offline/offline.html") return res.end("ok");
   if (path==="/zq-dpi.txt") {
+    if (savedDpi===160) { res.writeHead(503); return res.end(); }
     if (!savedDpi) res.writeHead(404);
     return res.end(savedDpi?savedDpi+"\n":"");
   }
@@ -309,7 +313,7 @@ ws.on("connection",(s,req)=>{
     if (still && m.is_touch_down===0) setTimeout(()=>{still=false;},40);
     if (m.message_id===5 && word>>>24===0x5b) {
       changes.push(word>>8&255);
-      if (changes.length!==2) savedDpi=changes.at(-1);
+      savedDpi=changes.at(-1);
     }
     if (m.message_id===5 && word>>>24===0x5a) {
       const index=word>>8&1;

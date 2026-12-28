@@ -301,6 +301,8 @@ def main():
                     help="BOX_1189B trial: overlap Bluetooth and receiver startup with browser services")
     ap.add_argument("--prewarm-carplay", action="store_true",
                     help="trial: request wireless HEVC video at session start even before a browser connects")
+    ap.add_argument("--fast-touch", action="store_true",
+                    help="trial: send single-contact input in one write on the local control socket")
     ap.add_argument("--keep-compressed-video-focus", "--hevc-keep-video-focus",
                     dest="hevc_keep_video_focus", action="store_true",
                     help="experimental: retain compressed video focus across browser disconnect")
@@ -317,6 +319,8 @@ def main():
         ap.error("--frame-timing requires --native-video-diag")
     if args.prewarm_carplay and not args.native_view_areas:
         ap.error("--prewarm-carplay requires --native-view-areas")
+    if args.fast_touch and (not args.native_hevc or args.native_only):
+        ap.error("--fast-touch requires a complete --native-hevc build")
     if (args.trace_startup or args.fast_carplay or args.trace_cpu) and (not args.native_hevc or args.native_only):
         ap.error("CarPlay startup experiments require a complete HEVC build")
     boot_test = args.wifi_fast_boot or args.wifi_boot_ht40
@@ -447,13 +451,14 @@ def main():
             build_dir = ROOT / "build"
             build_dir.mkdir(exist_ok=True)
             with tempfile.TemporaryDirectory(prefix="hevc-", dir=build_dir) as directory:
-                for name in native_hevc.PINNED:
+                for name in native_hevc.native_components(args.fast_touch):
                     path = f"usr/z-loader/{'bin' if name == 'z-tesla' else 'lib'}/{name}"
                     content, report = native_hevc.patch_native(
                         name, base.read(path), Path(directory) / (name + ".build"),
                         diagnostics=args.native_video_diag,
                         keep_video_focus=args.hevc_keep_video_focus, view_areas=args.native_view_areas,
-                        frame_timing=args.frame_timing, prewarm_carplay=args.prewarm_carplay)
+                        frame_timing=args.frame_timing, prewarm_carplay=args.prewarm_carplay,
+                        fast_touch=args.fast_touch)
                     if name == 'z-tesla':
                         content, crypto_report = build_crypto_neon.patch_binary(content, *crypto_payload)
                         if args.arm_poly1305:

@@ -19,6 +19,7 @@ from build_patch import CUSTOM_VERSION
 FIRMWARE = None
 BUILD = Path("build")
 PACKAGE_VERSION = CUSTOM_VERSION
+TOUCH_PATH = "usr/z-loader/lib/libzlink.so"
 
 
 class PackageTests(unittest.TestCase):
@@ -120,7 +121,7 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(len(initial), 2)
         self.install(self.hevc, "hevc")
         expanded = (self.misc / "zq-native/stock/native.list").read_text().splitlines()
-        self.assertEqual(len(expanded), 5)
+        self.assertCountEqual(expanded, self.listing)
         self.install(BUILD / f"restore_native_{PACKAGE_VERSION}.zip", "restore")
         self.assert_stock()
 
@@ -136,11 +137,12 @@ class PackageTests(unittest.TestCase):
         self.assert_stock()
         self.assertFalse(flag.exists())
 
-    def test_four_file_backup_expands_to_include_keyframe_library(self):
+    def test_previous_backup_expands_to_include_new_library(self):
         # Reproduce the previous generation's native file list without needing
         # a historical vendor-containing package in the repository.
-        previous = Path(self.temp.name) / "four-file-native.zip"
-        added = "usr/z-loader/lib/libzlink-main.so"
+        previous = Path(self.temp.name) / "previous-native.zip"
+        paths = {line.split()[1] for line in self.listing}
+        added = TOUCH_PATH if TOUCH_PATH in paths else "usr/z-loader/lib/libzlink-main.so"
         with zipfile.ZipFile(self.hevc) as source, zipfile.ZipFile(previous, "w") as dest:
             for entry in source.infolist():
                 if entry.filename == added: continue
@@ -149,12 +151,12 @@ class PackageTests(unittest.TestCase):
                     data = "".join(line + "\n" for line in data.decode().splitlines()
                                    if line.split()[1] != added).encode()
                 dest.writestr(entry, data)
-        self.install(previous, "four-file")
+        self.install(previous, "previous")
         backup = self.misc / "zq-native/stock"
-        self.assertEqual(len((backup / "native.list").read_text().splitlines()), 4)
+        self.assertEqual(len((backup / "native.list").read_text().splitlines()), len(paths) - 1)
         self.assertEqual((self.root / added).read_bytes(), self.base.read(added))
-        self.install(self.hevc, "five-file")
-        self.assertEqual(len((backup / "native.list").read_text().splitlines()), 5)
+        self.install(self.hevc, "current")
+        self.assertCountEqual((backup / "native.list").read_text().splitlines(), self.listing)
         self.assertEqual((backup / added).read_bytes(), self.base.read(added))
         self.install(BUILD / f"restore_native_{PACKAGE_VERSION}.zip", "restore")
         self.assert_stock()
@@ -475,26 +477,38 @@ sleep() { echo "$time $1" >> waits; }
                 self.assertEqual(z.read(path), expected)
                 self.assertEqual(z.getinfo(path).external_attr >> 16, 0o755)
             self.assertFalse(any(path.endswith(".ko") for path in names))
-            self.assertEqual({p for p in names if p.endswith(".so")}, {
+            libraries = {
                 "usr/z-loader/lib/libAirPlay.so", "usr/z-loader/lib/libScreenStream.so",
-                "usr/z-loader/lib/libzlink-main.so"})
+                "usr/z-loader/lib/libzlink-main.so"}
+            if "fast-touch" in options:
+                libraries.add(TOUCH_PATH)
+            self.assertEqual({p for p in names if p.endswith(".so")}, libraries)
             self.assertEqual(z.read("usr/z-loader/webversion"), (PACKAGE_VERSION + "\n").encode())
             settings = z.read("usr/z-loader/zjinnova/web/zq-settings.js")
             self.assertIn(b"const NATIVE_HEVC = true;", settings)
             self.assertNotIn(b"const NATIVE_HEVC = false;", settings)
-            self.assertRegex(settings, rb"if \(NATIVE_HEVC\) \{\s*settings\.vmode = 2;\s*settings\.fps = 60;")
+            self.assertRegex(settings, rb"if \(NATIVE_HEVC\) \{\s*settings\.vmode = 2;[^{}]*settings\.fps = 60;")
             self.assertIn(b"This player always requests HEVC", settings)
             self.assertNotIn(b"zq-h264", settings)
             from build_patch import BUNDLE_PATH
             self.assertIn(b'var Mf=__zq.mode|0;', z.read(BUNDLE_PATH))
             import json
             manifests = json.loads(z.read("misc/zq-native/hevc-build.json"))
+            touch = [item for item in manifests if item["file"] == "libzlink.so"]
+            self.assertEqual(len(touch), int("fast-touch" in options))
+            if touch:
+                self.assertTrue(touch[0]["fast_touch"])
+                self.assertEqual(touch[0]["patched_sha256"], hashlib.sha256(z.read(TOUCH_PATH)).hexdigest())
             tesla = next(item for item in manifests if item["file"] == "z-tesla")
             self.assertIn("zq_mode_exit", [p["handler"] for p in tesla["patches"]])
             self.assertIn("zq_mode_runtime_result", [p["handler"] for p in tesla["patches"]])
             self.assertIn("zq_mode_init_result", [p["handler"] for p in tesla["patches"]])
             receiver = next(item for item in manifests if item["file"] == "libzlink-main.so")
-            self.assertIn("zq_focus_exit", [p["handler"] for p in receiver["patches"]])
+            handlers = {p["handler"] for p in receiver["patches"]}
+            self.assertIn("zq_focus_exit", handlers)
+            self.assertEqual(receiver.get("fast_touch", False), bool(touch))
+            for handler in ("zq_header_entry", "zq_body_entry"):
+                self.assertEqual(handler in handlers, bool(touch))
             # Native generations activate together on an explicit owner reboot.
             # Do not regress to restarting only z-link while z-tesla stays old.
             self.assertNotIn(b"killall z-link", z.read("update.sh"))
@@ -507,7 +521,8 @@ sleep() { echo "$time $1" >> waits; }
             self.assertIn(b"OPENSSL_CONF=$LOADER_PATH/zq-openssl.cnf",
                           z.read("usr/z-loader/bin/z-tesla-sh.sh"))
             self.assertIn(b"function checkFrameNum", z.read("usr/z-loader/zjinnova/web/worker.js"))
-            self.assertEqual(len(self.listing), 5)
+            self.assertCountEqual([line.split()[1] for line in self.listing],
+                                  libraries | {"usr/z-loader/bin/z-tesla", "usr/z-loader/bin/z-link.sh"})
             for line in self.listing:
                 checksum, path = line.split()
                 self.assertEqual(hashlib.md5(self.base.read(path)).hexdigest(), checksum)

@@ -44,6 +44,8 @@ function displayDpiPanel() {
     saving = true;
     render("Saving on the adapter…");
     try {
+      // The adapter may commit the change even if every confirmation is lost.
+      stored = undefined;
       window.__zq.sendDpi(selected);
       for (const delay of [100, 250, 600]) {
         await new Promise(resolve => setTimeout(resolve, delay));

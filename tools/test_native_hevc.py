@@ -65,9 +65,9 @@ DIAG_FILES = {k: DIAG_ROOT + k + ".txt" for k in ("request", "phone", "sender", 
 
 
 class Machine:
-    def __init__(self, name, base=0, files=None):
+    def __init__(self, name, base=0, files=None, *, image=None):
         self.base = base
-        self.elf = ELF((BUILD / name).read_bytes())
+        self.elf = ELF((BUILD / name).read_bytes() if image is None else image)
         self.uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
         for p in self.elf.ph:
             if p[0] == 1:

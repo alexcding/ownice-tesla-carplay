@@ -311,6 +311,23 @@ Omit the flag and reinstall the full package to disable it. The paired
 player also reads the receiver's display dimensions in parallel with the
 control handshake to avoid restarting CarPlay from an older browser size.
 
+The experimental `--fast-touch` option requires a complete `--native-hevc`
+build. It adds `libzlink.so` to the native backup and changes single-contact
+input for every projection mode that uses that library. It sends the header
+and body together and requests TCP_NODELAY on the adapter's local control
+connection. The paired `libzlink-main.so` waits for the full control header
+and body before dispatch. An interrupted message forces the local control
+connection to reopen. Wi-Fi, video and audio sockets keep their existing settings.
+
+Run `build/crypto-env/bin/python -I tools/test_touch_transport.py --firmware stock.zip`
+to compare both ARM senders offline and exercise the receiver with split
+and interrupted messages. With a full write, the sender used one send and
+zero heap allocations per event, down from two sends and three allocations.
+End-to-end latency and compatibility on the adapter are unverified.
+To remove this experiment, restore the native backup and reboot before
+installing a build without the option. Omitting the option alone would
+leave the optimized sender paired with the old control reader.
+
 Flash a build over the adapter's web API, then power-cycle:
 
 ```sh

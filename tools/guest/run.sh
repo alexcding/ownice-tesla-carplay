@@ -38,6 +38,9 @@ done < "$here/debian.sha256"
 unzip -oq "$stock" 'usr/z-loader/lib/*.so*' usr/z-loader/{zj_platform,zj_model,version,country,wifi-channel,wifi-channel-mode,bin/z-link} \
     usr/lib/libGbtsTask.so usr/bin/gocsdk -d "$root"
 unzip -oq "$patch" usr/z-loader/{bin/z-tesla,zq-openssl.cnf,lib/libAirPlay.so,lib/libScreenStream.so,lib/libzlink-main.so} -d "$root"
+if unzip -Z1 "$patch" usr/z-loader/lib/libzlink.so >/dev/null 2>&1; then
+    unzip -oq "$patch" usr/z-loader/lib/libzlink.so -d "$root"
+fi
 cp "$here/init" "$root/init"
 chmod +x "$root"/{init,usr/bin/gocsdk,usr/z-loader/bin/z-link,usr/z-loader/bin/z-tesla}
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=localhost' \

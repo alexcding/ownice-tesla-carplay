@@ -23,6 +23,12 @@ PINNED = {
     "z-tesla": "fabf68f52d56e487a591e1229c3e2fa3c9006a9efc91bb4af57c03f1bd501ed8",
     "libzlink-main.so": "9cba83a9297299dcacd3acd0d1e1fd1d73750c62f733f28dc77eb75df7452e2e",
 }
+TOUCH_LIB = "libzlink.so"
+STOCK_HASHES = {**PINNED, TOUCH_LIB: "980f51e20bc721abc2a1eec85eada1aad7d3d5cfdab49f1df34befa53f1161f1"}
+
+
+def native_components(fast_touch):
+    return STOCK_HASHES if fast_touch else PINNED
 
 
 def align(n, unit=0x10000):
@@ -151,7 +157,7 @@ def getter(name, symbol, dereference=False):
 
 
 def payload(elf, name, directory, diagnostics=False, keep_video_focus=False, view_areas=False, frame_timing=False,
-            prewarm_carplay=False):
+            prewarm_carplay=False, fast_touch=False):
     base = align(max(p[2] + p[5] for p in elf.ph if p[0] == 1))
     asm = ".syntax unified\n.thumb\n.text\n"
     cfiles, patches = [], []
@@ -296,6 +302,63 @@ zq_focus_exit:
 """
         patches = [(0x5a498, bytes.fromhex("00bf0837"), "zq_focus_exit")]
         absolute = {"request_keyframe": 0x5a6bd, "focus_resume": 0x5a49d}
+        if fast_touch:
+            # Replace only the two calls in the port 50888 control loop.
+            cfiles.append("control_receive.c")
+            asm += """
+.global zq_header_entry
+.thumb_func
+zq_header_entry:
+    bl zq_control_header
+    b.w header_resume
+.global zq_body_entry
+.thumb_func
+zq_body_entry:
+    bl zq_read_control
+    b.w body_resume
+"""
+            absolute.update(header_resume=0x4f417, body_resume=0x4f449)
+            patches += [(0x4f412, bytes.fromhex("e7f70ae8"), "zq_header_entry"),
+                        (0x4f444, bytes.fromhex("e7f796ec"), "zq_body_entry")]
+    elif name == TOUCH_LIB:
+        cfiles = ["touch_transport.c"]
+        # Stock libzlink_touch_event uses these two PC-relative globals.
+        constants.update(touch_fd=0x3fe80, touch_mutex=0x3fe88)
+        asm += getter("zq_control_fd", "touch_fd")
+        asm += getter("zq_control_mutex", "touch_mutex")
+        # Only the 127.0.0.1:50888 control connect. Keep r0 for cmp at resume.
+        asm += """
+.global zq_connect_entry
+.thumb_func
+zq_connect_entry:
+    bl zq_control_connect
+    b.w connect_resume
+.global zq_failed_close
+.thumb_func
+zq_failed_close:
+    bl zq_control_close
+    b.w failed_close_resume
+.global zq_session_close
+.thumb_func
+zq_session_close:
+    bl zq_control_close
+    b.w session_close_resume
+.global zq_shutdown_control
+.thumb_func
+zq_shutdown_control:
+    @ Linux ARM EABI shutdown(fd, SHUT_RDWR). The reader still owns close.
+    push {r7, lr}
+    movs r1, #2
+    movw r7, #293
+    svc #0
+    pop {r7, pc}
+"""
+        absolute = {"connect_resume": 0x16927, "failed_close_resume": 0x16939,
+                    "session_close_resume": 0x16981}
+        patches = [(0x16922, bytes.fromhex("f4f78eed"), "zq_connect_entry"),
+                   (0x16934, bytes.fromhex("f5f74cea"), "zq_failed_close"),
+                   (0x1697c, bytes.fromhex("f5f728ea"), "zq_session_close"),
+                   (0x17c68, bytes.fromhex("80b58ab0"), "zq_touch_event")]
     else:
         raise ValueError(name)
     if keep_video_focus and name == "z-tesla":
@@ -377,7 +440,10 @@ zq_diag_write_entry:
         "libAirPlay.so": "CFStringCreateWithCString CFDictionaryCreateMutable CFDictionarySetValue CFDictionaryGetValue CFArrayCreateMutable CFArrayAppendValue CFRelease fopen fclose",
         "libScreenStream.so": "ScreenStreamGetContext CFEqual CFGetTypeID CFDataGetTypeID CFGetInt64 CFDataGetBytePtr CFDataGetLength ScreenStreamSend_CB malloc free memcpy",
         "z-tesla": "fopen fclose unlink access fwrite system",
-        "libzlink-main.so": "",
+        "libzlink-main.so": "RecvFromClient" if fast_touch else "",
+        TOUCH_LIB: ("FoxClientConnect setsockopt pthread_mutex_lock pthread_mutex_unlock "
+                    "zj__control__input__init zj__control__input__get_packed_size "
+                    "zj__control__input__pack send close"),
     }[name].split()
     if diagnostics and name == "libzlink-main.so":
         required += "fopen fclose fwrite access remove AirPlayReceiverSessionForceKeyFrame".split()
@@ -597,9 +663,11 @@ zq_area_event:
 
 
 def patch_native(name, original, directory, diagnostics=False, keep_video_focus=False, view_areas=False, frame_timing=False,
-                 prewarm_carplay=False):
-    if name not in PINNED or hashlib.sha256(original).hexdigest() != PINNED[name]:
+                 prewarm_carplay=False, fast_touch=False):
+    if name not in STOCK_HASHES or hashlib.sha256(original).hexdigest() != STOCK_HASHES[name]:
         raise ValueError(f"{name}: stock SHA-256 mismatch; refusing patch")
+    if name == TOUCH_LIB and not fast_touch:
+        raise ValueError("touch sender requires the paired fast-touch receiver")
     elf = ELF(original)
     if view_areas and not (diagnostics and keep_video_focus):
         raise ValueError("view areas require diagnostics and retained focus")
@@ -608,7 +676,7 @@ def patch_native(name, original, directory, diagnostics=False, keep_video_focus=
     if prewarm_carplay and not view_areas:
         raise ValueError("CarPlay prewarm requires the paired player")
     base, code, patches, symbols = payload(elf, name, directory, diagnostics, keep_video_focus, view_areas,
-                                          frame_timing, prewarm_carplay)
+                                          frame_timing, prewarm_carplay, fast_touch)
     result = bytearray(original)
     if view_areas and name == "libAirPlay.so":
         # One zero-initialized capability word per receiver process, after
@@ -665,20 +733,22 @@ def patch_native(name, original, directory, diagnostics=False, keep_video_focus=
         raise ValueError("patch changed imports")
     if any(p[0] == 1 and p[6] & 3 == 3 for p in patched.ph):
         raise ValueError("writable executable load segment")
-    report = {"file": name, "stock_sha256": PINNED[name],
+    report = {"file": name, "stock_sha256": STOCK_HASHES[name],
               "patched_sha256": hashlib.sha256(result).hexdigest(),
               "payload_address": hex(base), "payload_bytes": len(code), "patches": changes}
     if view_areas and name == "z-tesla":
         report["boot_fps"] = {"old": 30, "new": 60, "addresses": list(map(hex, sites))}
         if prewarm_carplay:
             report["prewarm_carplay"] = True
-    if diagnostics:
+    if name == TOUCH_LIB or (fast_touch and name == "libzlink-main.so"):
+        report.update(fast_touch=True, deployment_validated=False)
+    if diagnostics and name != TOUCH_LIB:
         report["diagnostics"] = True
     if frame_timing and name == "libScreenStream.so":
         report["frame_timing"] = True
-    if view_areas:
+    if view_areas and name != TOUCH_LIB:
         report["view_areas"] = True
-    if keep_video_focus:
+    if keep_video_focus and name != TOUCH_LIB:
         report["keep_video_focus"] = True
         report["focus_retained_modes"] = [1, 2]
     (directory / "manifest.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -692,16 +762,18 @@ def main():
     p.add_argument("--diagnostics", action="store_true")
     p.add_argument("--frame-timing", action="store_true")
     p.add_argument("--prewarm-carplay", action="store_true")
+    p.add_argument("--fast-touch", action="store_true", help="test the optional loopback input transport")
     p.add_argument("--keep-video-focus", action="store_true")
     p.add_argument("--view-areas", action="store_true",
                    help="test the paired view-area hooks with diagnostics and retained focus")
     args = p.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     reports = []
-    for name in PINNED:
+    for name in native_components(args.fast_touch):
         data, report = patch_native(name, (args.input_dir / name).read_bytes(),
                                     args.out_dir / (name + ".build"), args.diagnostics,
-                                    args.keep_video_focus, args.view_areas, args.frame_timing, args.prewarm_carplay)
+                                    args.keep_video_focus, args.view_areas, args.frame_timing,
+                                    args.prewarm_carplay, fast_touch=args.fast_touch)
         (args.out_dir / name).write_bytes(data)
         reports.append(report)
     print(json.dumps(reports, indent=2))
