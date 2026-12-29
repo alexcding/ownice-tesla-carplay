@@ -33,6 +33,7 @@ it, and the 40 MHz retry counter is keyed on it.
 import argparse
 import hashlib
 import io
+import re
 import sys
 import tempfile
 import urllib.request
@@ -539,12 +540,53 @@ def main():
                                   f"{NATIVE_META}/crypto-build.json", f"{NATIVE_META}/OPENSSL-LICENSE",
                                   f"{NATIVE_META}/native.list", f"{NATIVE_META}/restore.sh"}
         entries = {path: value for path, value in entries.items() if path in allowed}
+    if args.native_hevc:
+        package_receiver_delta(entries, base.read(READER_PATH))
     options = ",".join(sorted(k.replace("_", "-") for k, v in vars(args).items() if v is True))
     write_zip(Path(args.out), args.version, entries, options)
 
 
 BUILD_ID_PATH = "usr/z-loader/zq-build"
 BUILD_INFO_PATH = "usr/z-loader/zjinnova/web/zq-build.txt"
+READER_PATH = "usr/z-loader/lib/libzlink-main.so"
+
+
+def package_receiver_delta(entries, original):
+    """Keep the stock receiver's embedded credentials on the adapter.
+
+    Only changed instruction/header bytes and the appended payload travel
+    in the ZIP. The native manifest still describes the installed library.
+    """
+    import native_hevc
+    patched, _ = entries.pop(READER_PATH)
+    stock_hash = native_hevc.STOCK_HASHES["libzlink-main.so"]
+    if hashlib.sha256(original).hexdigest() != stock_hash or len(patched) <= len(original):
+        raise ValueError("unexpected receiver base or layout")
+    writes = []
+    changed = 0
+    i = 0
+    while i < len(original):
+        if original[i] == patched[i]:
+            i += 1
+            continue
+        start = i
+        while i < len(original) and original[i] != patched[i]:
+            i += 1
+        changed += i - start
+        # The pinned ELF changes only headers and short instruction sites.
+        if changed > 256 or i - start > 32:
+            raise ValueError("unexpected receiver rewrite")
+        octets = "".join(f"\\{byte:03o}" for byte in patched[start:i])
+        writes.append(f"    printf '{octets}' | dd of=\"$stage\" bs=1 seek={start} conv=notrunc 2>/dev/null || return 1")
+    if not writes:
+        raise ValueError("missing receiver edits")
+    entries[READER_PATH + ".append"] = (patched[len(original):], 0o644)
+    installer, mode = entries[UPDATE_SH_PATH]
+    entries[UPDATE_SH_PATH] = (player_patches.apply(installer, [
+        ("pin local receiver", "@READER_STOCK@", stock_hash, 1),
+        ("apply exact receiver changes", "    # @READER_WRITES@", "\n".join(writes), 1),
+        ("verify staged receiver", "@READER_OUTPUT@", hashlib.sha256(patched).hexdigest(), 1),
+    ]), mode)
 
 
 def build_identity(version, entries, options):
@@ -561,6 +603,11 @@ def build_identity(version, entries, options):
 
 
 def write_zip(out, version, entries, options=""):
+    for name, (data, _) in entries.items():
+        blob = data.encode() if isinstance(data, str) else data
+        if (name == READER_PATH or name.lower().endswith((".key", ".crt", ".pem", ".p12")) or
+                re.search(rb"-----BEGIN [^\r\n]{0,32}(PRIVATE KEY|CERTIFICATE)-----", blob)):
+            raise ValueError("refusing sensitive package member: " + name)
     entries = {**entries, **build_identity(version, entries, options)}
 
     def entry(name, mode):

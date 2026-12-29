@@ -6,7 +6,9 @@ PackageTests also requires packages already built by build_patch.py.
 """
 import argparse
 import hashlib
+import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -163,6 +165,11 @@ class PackageTests(unittest.TestCase):
 
     def test_fresh_install_and_restore(self):
         self.install(self.hevc)
+        with zipfile.ZipFile(self.hevc) as package:
+            for record in json.loads(package.read("misc/zq-native/hevc-build.json")):
+                name = record["file"]
+                path = self.root / "usr/z-loader" / ("bin" if name == "z-tesla" else "lib") / name
+                self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), record["patched_sha256"], name)
         backup = self.misc / "zq-native/stock"
         for line in self.listing:
             expected, path = line.split()
@@ -214,7 +221,7 @@ class PackageTests(unittest.TestCase):
         # a historical vendor-containing package in the repository.
         previous = Path(self.temp.name) / "previous-native.zip"
         paths = {line.split()[1] for line in self.listing}
-        added = TOUCH_PATH if TOUCH_PATH in paths else "usr/z-loader/lib/libzlink-main.so"
+        added = TOUCH_PATH if TOUCH_PATH in paths else "usr/z-loader/lib/libAirPlay.so"
         with zipfile.ZipFile(self.hevc) as source, zipfile.ZipFile(previous, "w") as dest:
             for entry in source.infolist():
                 if entry.filename == added: continue
@@ -232,6 +239,27 @@ class PackageTests(unittest.TestCase):
         self.assertEqual((backup / added).read_bytes(), self.base.read(added))
         self.install(BUILD / f"restore_native_{PACKAGE_VERSION}.zip", "restore")
         self.assert_stock()
+
+    def test_receiver_delta_rejects_corruption_before_install(self):
+        for case in ("corrupt", "missing", "wrong-base"):
+            with self.subTest(case=case):
+                source = self.root / READER_PATH
+                source.write_bytes(self.base.read(READER_PATH) if case != "wrong-base" else b"wrong base")
+                before = {line.split()[1]: (self.root / line.split()[1]).read_bytes() for line in self.listing}
+                broken = Path(self.temp.name) / (case + ".zip")
+                with zipfile.ZipFile(self.hevc) as package, zipfile.ZipFile(broken, "w") as out:
+                    for entry in package.infolist():
+                        data = package.read(entry.filename)
+                        if entry.filename == READER_PATH + ".append":
+                            if case == "missing":
+                                continue
+                            if case == "corrupt":
+                                data = data[:-1]
+                        out.writestr(entry, data)
+                self.install(broken, case, success=False)
+                for path, data in before.items():
+                    self.assertEqual((self.root / path).read_bytes(), data, path)
+                self.assertFalse((self.misc / "zq-native/active").exists())
 
     def test_nonstock_new_file_aborts_upgrade_before_replacements(self):
         self.install(self.native, "native-test")
@@ -554,7 +582,12 @@ sleep() { echo "$time $1" >> waits; }
                 "usr/z-loader/lib/libzlink-main.so"}
             if "fast-touch" in options:
                 libraries.add(TOUCH_PATH)
-            self.assertEqual({p for p in names if p.endswith(".so")}, libraries)
+            self.assertEqual({p for p in names if p.endswith(".so")}, libraries - {READER_PATH})
+            self.assertIn(READER_PATH + ".append", names)
+            self.assertNotIn(b"@READER_", z.read("update.sh"))
+            for path in names:
+                self.assertIsNone(re.search(
+                    rb"-----BEGIN [^\r\n]{0,32}(PRIVATE KEY|CERTIFICATE)-----", z.read(path)), path)
             self.assertEqual(z.read("usr/z-loader/webversion"), (PACKAGE_VERSION + "\n").encode())
             settings = z.read("usr/z-loader/zjinnova/web/zq-settings.js")
             self.assertIn(b"const NATIVE_HEVC = true;", settings)
@@ -564,7 +597,6 @@ sleep() { echo "$time $1" >> waits; }
             self.assertNotIn(b"zq-h264", settings)
             from build_patch import BUNDLE_PATH
             self.assertIn(b'var Mf=__zq.mode|0;', z.read(BUNDLE_PATH))
-            import json
             manifests = json.loads(z.read("misc/zq-native/hevc-build.json"))
             touch = [item for item in manifests if item["file"] == "libzlink.so"]
             self.assertEqual(len(touch), int("fast-touch" in options))

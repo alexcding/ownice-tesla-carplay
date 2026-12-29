@@ -8,7 +8,7 @@ latency, faster encryption, recovery from black screens, and a settings panel in
 
 ![CarPlay streamed as HEVC (1936×1080) in the browser, with the video diagnostics overlay](docs/images/carplay-hevc.jpg)
 
-**Latest release: [2.9.11-oc15](https://github.com/alexcding/ownice-tesla-carplay/releases/tag/2.9.11-oc15)**
+**Latest release: [2.9.11-oc28](https://github.com/alexcding/ownice-tesla-carplay/releases/tag/2.9.11-oc28)**
 for the Ownice T3 on stock **2.9.11 / build 202402031913**. It installs through the
 adapter's own web page, no terminal needed.
 
@@ -206,15 +206,21 @@ still shows the session timeline, reconnect duration and receiver status.
 
 ## Download and install
 
-1. Download **`update_tesla_hevc_2.9.11-oc15.zip`** from the
-   [release](https://github.com/alexcding/ownice-tesla-carplay/releases/tag/2.9.11-oc15).
-   Leave it zipped.
+1. Download **`update_tesla_hevc_2.9.11-oc28.zip`** from the
+   [release](https://github.com/alexcding/ownice-tesla-carplay/releases/tag/2.9.11-oc28).
+   Check its digest against `SHA256SUMS.txt` and leave it zipped.
 2. Connect to the adapter's Wi-Fi and open **http://3.3.3.3**.
 3. Upload the ZIP with the normal firmware update option, and wait until it finishes.
    Don't cut power while it installs.
 4. **Power-cycle the adapter**, then reconnect the phone.
-5. In the Tesla browser, open **https://www.zbox.link**. On oc15, choose HEVC or
-   H.264 and **Apply & reload**.
+5. Open **https://www.zbox.link** in a Tesla browser with HEVC decoding.
+   Native 1080p and automatic resizing are enabled by default.
+
+The oc28 release build ID is `2.9.11-oc28+30c301e4d520`. The installer
+applies the receiver changes locally using the verified original library
+or its stock backup. If verification fails, check the native status log
+before retrying. The exact release package passed local installation,
+rollback and Chrome tests. It has not been installed on the test adapter.
 
 Supported base: **Ownice T3 stock 2.9.11 / build 202402031913**. Older firmware (such as
 2.9.2) and other models are unverified; update to the official 2.9.11 first. Keep only one
@@ -225,7 +231,8 @@ player window connected at a time.
 fallback, but the stock player still uses its JPEG path; passthrough, HEVC and the
 other features need the update.
 
-**Roll back:** upload `restore_native_2.9.11-oc15.zip` the same way and power-cycle. For a
+**Native rollback** — Upload `restore_native_2.9.11-oc28.zip` the same way and power-cycle.
+This restores the receiver and leaves the web and Wi-Fi changes in place. For a
 complete stock reinstall, use the official
 [vendor 2.9.11 ZIP](https://cdn.zjinnova.com/tesla/en/update_tesla0817.zip) (MD5
 `3a743be56b60df524825cffcf45238cd`; keep a private copy and don't rehost it, as it
@@ -253,11 +260,13 @@ verifies it, and applies the patches.
 # browser player + HTTPS fix + ChaCha20 TLS
 python3 -I tools/build_patch.py --out build/update_tesla.zip
 
-# complete HEVC candidate: native receiver + NEON + browser files
+# oc28 release configuration
 python3 -m venv build/crypto-env
 build/crypto-env/bin/pip install -r tools/requirements-crypto-neon.txt
 build/crypto-env/bin/python -I tools/build_patch.py --native-hevc --native-video-diag \
-  --keep-compressed-video-focus --out build/update_tesla_hevc_2.9.11-oc28.zip
+  --keep-compressed-video-focus --native-view-areas --wifi-boot-ht40 --wifi-fast-boot \
+  --fast-carplay --fast-touch --fast-bt-reconnect --fast-wifi-info --prewarm-carplay \
+  --out build/update_tesla_hevc_2.9.11-oc28.zip
 
 # native rollback package
 python3 -I tools/build_patch.py --restore-native --out build/restore_native.zip

@@ -47,6 +47,29 @@ while read -r sum path; do
     "$SENDER") has_sender=1 ;;
   esac
 done < "$LIST"
+# A full HEVC update carries only the receiver edits. Stage from a verified
+# original, never from the previous patched version. Do this before changing
+# the live files, backup inventory or active generation.
+stage_reader() {
+    [ "$has_reader" = 1 ] && [ ! -e "./$READER" ] || return 1
+    base="$ROOT/$READER"
+    if [ -f "$ZQ/stock/COMPLETE" ] && [ -f "$ZQ/stock/$READER" ]; then
+        base="$ZQ/stock/$READER"
+    fi
+    stage="./$READER.zq-stage"
+    [ ! -e "$stage" ] && [ ! -L "$stage" ] || return 1
+    cp -p "$base" "$stage" || return 1
+    digest=$(sha256sum "$stage") || return 1
+    [ "${digest%% *}" = "@READER_STOCK@" ] || return 1
+    # @READER_WRITES@
+    cat "./$READER.append" >> "$stage" || return 1
+    digest=$(sha256sum "$stage") || return 1
+    [ "${digest%% *}" = "@READER_OUTPUT@" ] || return 1
+    rm -f "./$READER.append" && mv "$stage" "./$READER"
+}
+if [ -f "./$READER.append" ]; then
+    stage_reader || { log "receiver verification failed, aborted; nothing changed"; exit 1; }
+fi
 if [ "$has_reader" = 1 ] || [ "$has_sender" = 1 ] || [ -e "./$READER" ] || [ -e "./$SENDER" ]; then
   if [ "$has_reader" != 1 ] || [ ! -f "./$READER" ] ||
      { [ "$has_sender" = 1 ] && [ ! -f "./$SENDER" ]; } ||
