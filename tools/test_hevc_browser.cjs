@@ -14,7 +14,10 @@ const settings = (baseline
   ? execFileSync("git", ["show","2.9.11-oc15:player/zq-settings.js"], {encoding:"utf8",cwd:__dirname})
   : readFileSync(join(__dirname, "../player/zq-settings.js"), "utf8"))
   .replace("const NATIVE_HEVC = false;", "const NATIVE_HEVC = true;");
-const worker = readFileSync(join(__dirname, "../player/worker.js"));
+// Compare the settings and decoder from the same revision.
+const worker = baseline
+  ? execFileSync("git", ["show","2.9.11-oc15:player/worker.js"], {cwd:__dirname})
+  : readFileSync(join(__dirname, "../player/worker.js"));
 const pair = execFileSync("ffmpeg", ["-loglevel","error","-f","lavfi","-i","testsrc2=size=640x360",
   "-frames:v","2","-c:v","libx265","-x265-params","log-level=error:bframes=0:aud=1","-f","hevc","pipe:1"]);
 const split = pair.indexOf(Buffer.from([0,0,1,35 << 1,1]), 4);

@@ -11,19 +11,19 @@
   const PROJECT_URL = "github.com/alexcding/ownice-tesla-carplay";
   const KEY = "zq.settings";
   const NATIVE_HEVC = false; // set by the opt-in native package builder
-  const DEV_PROXY = false; // set by tools/dev_player.py: debug overlay always on
+  const PAIRED_RECEIVER = false; // native CarPlay view areas
   // vmode is the video mode sent to the box as is_h264_mode: 0 JPEG (local decode),
   // 1 H.264 passthrough, 2 HEVC passthrough. The box treats any non-zero value as
   // passthrough; the codec is decided by what the native receiver advertises (2 vs 1).
-  const DEFAULTS = {res: "auto", fps: 60, vmode: NATIVE_HEVC ? 2 : 1, smooth: false, sock: "worker", debug: false};
-  const AUTO_MAX_HEIGHT = 1200; // Model 3/Y screen height; S/X browser windows are smaller than 1300
+  const DEFAULTS = {res: "auto", fps: 60, vmode: NATIVE_HEVC ? 2 : 1, smooth: false, sock: "worker"};
+  const AUTO_MAX_HEIGHT = 1200; // Keep default traffic bounded on larger panels.
   // Auto HD: the window size scaled up (by devicePixelRatio, at least 1.5x)
   // within DiPlay's ~3.7 MP budget for 50+ fps.
   const HD_MIN_SCALE = 1.5;
   const HD_MAX_PIXELS = 3.7e6;
   const HD_MAX_HEIGHT = 1800;
   const RESOLUTIONS = [
-    ["auto", "Auto (screen)"],
+    ["auto", "Auto (1×)"],
     ["hd", "Auto HD"],
     ["540", "540p"],
     ["720", "720p"],
@@ -31,6 +31,24 @@
     ["1080", "1080p"],
     ["1440", "1440p"],
   ];
+  // Match the areas advertised by the paired receiver. Each preset keeps
+  // one coded size while the iPhone lays out the visible portion.
+  const DISPLAYS = [
+    {key:"auto", label:"Native", w:1920, h:1080, side:1168, wide:{w:1184,h:920}},
+    {key:"medium", label:"Medium", w:2304, h:1296, side:1408, wide:{w:1424,h:1106}},
+    {key:"high", label:"High", w:2560, h:1440, side:1552, wide:{w:1584,h:1230}},
+  ];
+  function closestArea(w,h) {
+    // The geometric mean is where both rectangles fill equal viewport area.
+    const ratio = w/h, middle = this.wide.w/this.wide.h;
+    if (ratio >= Math.sqrt(middle * this.w/this.h)) return 0;
+    return ratio < Math.sqrt(middle * this.side/this.h) ? 1 : 2;
+  }
+  for (const profile of DISPLAYS) profile.area = closestArea;
+  const PAIRED_RESOLUTIONS = DISPLAYS.map(p => [p.key, p.label, p.h + "p"]);
+  function viewProfile(w,h) {
+    if (w === display.w && (h === display.h || h === display.h - 2)) return display;
+  }
 
   function load() {
     try {
@@ -55,6 +73,12 @@
   }
 
   const settings = load();
+  // Retire earlier paired presets, including an explicitly saved 720p.
+  const options = PAIRED_RECEIVER ? PAIRED_RESOLUTIONS : RESOLUTIONS;
+  if (!options.some(([key]) => key === settings.res)) settings.res = "auto";
+  const display = DISPLAYS.find(p => p.key === settings.res) || DISPLAYS[0];
+  delete settings.resolutionChosen;
+  const pairedViews = PAIRED_RECEIVER;
   // The native receiver negotiates before the browser opens. Never let a
   // stale preference or temporary decoder refusal flip it back to AVC.
   if (NATIVE_HEVC) {
@@ -63,10 +87,10 @@
     settings.fps = 60; // Ignore 30 fps preferences from earlier players.
   } else if (![0, 1].includes(settings.vmode)) settings.vmode = 1;
   delete settings.h264;
-  if (DEV_PROXY) settings.debug = true;
+  delete settings.debug; // Ignore the retired in-car overlay preference.
 
   // Read the control socket's session messages (the box's view of the phone
-  // session) for the debug overlay and the no-video recovery below. One
+  // session) for Chrome diagnostics and the no-video recovery below. One
   // listener on that socket; video is untouched.
   // since: when session_state last changed (the no-video recovery measures how
   // long the running session itself has been without video).
@@ -80,7 +104,7 @@
   }
   let interruptedAt = null, lastReconnect = null;
   const sessionHistory = [];
-  const ctrl = {state: null, since: 0, starts: 0, phone: null, boxMode: null, at: 0};
+  const ctrl = {state: null, since: 0, starts: 0, phone: null};
   if (window.WebSocket) {
     const NativeWebSocket = window.WebSocket;
     window.WebSocket = class extends NativeWebSocket {
@@ -95,15 +119,26 @@
             return; // not a JSON control message
           }
           if (!m || typeof m !== "object") return;
-          ctrl.at = performance.now();
           if (m.message_id === 11) {
+            const ended = [0,6,8].includes(m.session_state);
+            const changedProjection = m.phone_type && m.phone_type !== (ctrl.phone || 5);
+            // The receiver's size file can outlive a projection session.
+            // Discard even an in-flight read once that session is gone.
+            if (pairedViews && (m.session_state !== 4 || m.phone_type !== 5)) {
+              acceptDisplayReport = false;
+              reportedSize = null;
+            }
+            if (pairedViews && (ended || changedProjection)) {
+              boxSize = sessionSize = null;
+              if (changedProjection) lastCarPlayInit = null;
+            }
             if (m.session_state !== ctrl.state) {
               sessionHistory.push(m.session_state);
               if (sessionHistory.length > 6) sessionHistory.shift();
               if (ctrl.state === 4) interruptedAt ??= performance.now();
               // END clears the renderer, but the worker socket can survive it.
               // Frames from the previous session must not disarm the next one.
-              if (m.session_state === 6 || m.session_state === 8 || m.session_state === 0) {
+              if (ended) {
                 const current = sockets.get(nextSocket);
                 if (current) {
                   current.previousPicture ||= current.zqPainted;
@@ -120,15 +155,18 @@
             ctrl.state = m.session_state;
             ctrl.phone = m.phone_type;
           }
-          if ("is_h264_mode" in m) ctrl.boxMode = m.is_h264_mode;
           // UPDATE_INFO: the size the box's session now has.
           if (m.message_id === 14 && m.width > 0 && m.height > 0) sessionUpdated(m.width, m.height);
         });
       }
     };
   }
-  const hd = settings.res === "hd";
-  const target = settings.res === "auto" || hd ? 0 : parseInt(settings.res, 10);
+  const target = Number(settings.res) || 0;
+  function hdScale(w,h) {
+    const desired = Math.max(window.devicePixelRatio || 1, HD_MIN_SCALE);
+    const factor = Math.min(desired, Math.sqrt(HD_MAX_PIXELS / (w*h)));
+    return Math.max(1, factor);
+  }
 
   // The patched bundle opens the video socket through videoSocket(). In
   // "worker" mode the socket lives in worker.js, so frames go straight to the
@@ -244,7 +282,7 @@
     wake.dispatchMs = Math.max(0, start - e.timeStamp);
     if (e.cancelable) e.preventDefault();
     const {x, y} = mapTouch(e.clientX, e.clientY);
-    gesture = {id: e.pointerId, x, y, raw: false, started: e.timeStamp, nextHint: e.timeStamp + 200};
+    gesture = {id: e.pointerId, x, y, raw: false, started: e.timeStamp, nextHint: e.timeStamp + 80};
     touchSend(x, y, true);
     // Keep releases outside the picture. Window listeners still work if the
     // pointer has already gone up by the time capture is requested.
@@ -258,11 +296,12 @@
     gesture.y = y;
     touchStats.sent++;
     touchSend(x, y, true);
-    // The phone gets every changed point immediately. Hint only during
-    // sustained movement, leaving taps and short page swipes alone.
+    // A short swipe can be over before 200 ms. Use one short hint for
+    // its moving portion, then renew only during sustained movement.
     if (NATIVE_HEVC && videoWorker && e.type !== "pointerup" && e.timeStamp >= gesture.nextHint) {
-      gesture.nextHint = e.timeStamp + 80;
-      videoWorker.postMessage({id:"Drag", generation:videoWorker.zqGeneration ?? 0});
+      const early = e.timeStamp - gesture.started < 200;
+      gesture.nextHint = e.timeStamp + (early ? 120 : 80);
+      videoWorker.postMessage({id:"Drag", early, generation:videoWorker.zqGeneration ?? 0});
     }
   }
 
@@ -353,22 +392,19 @@
   // the box sets a session up at the size of the last INIT it received and
   // restarts it (~13 s phone reconnect) whenever a later INIT asks for another
   // size. So restart only when it is wanted:
-  //   load:    the phone is already connected (session running): ask for the
-  //            size the box holds (this page's last INIT/UPDATE_INFO, else the
-  //            size remembered from an earlier page), so the first connection
-  //            is the only one. The bundle fits the picture to the window. The
-  //            box does not report its size before INIT, so a size remembered
-  //            from another client's session still costs one restart (then it
-  //            is relearned). HEVC can reuse it only for a similar layout.
-  //   resize:  HEVC fits immediately, then requests a different aspect once
-  //            the window settles. Other modes retain the vendor debounce.
+  //   load:    reuse the paired display, including a live recovery height.
+  //   resize:  switch visible areas. Unpaired HEVC changes stream on aspect changes.
   //   restart: request a different size for deliberate no-video recovery.
 
   const SESSION_KEY = "zq.session";
   let sessionSize = null; // {w, h} remembered from the last UPDATE_INFO (any page)
   let boxSize = null; // what the box holds, as this page knows it: last INIT sent or UPDATE_INFO
+  // A restart itself causes END. Remember its request only for the next
+  // watchdog attempt, never as evidence of a live display on load.
+  let lastCarPlayInit = null;
   let lastWindow = null; // the window-based size at this page's last INIT
-  let reportedHeight = 0;
+  let reportedSize = null;
+  let acceptDisplayReport = true;
   async function readDisplaySize() {
     // Race the normal control handshake. Never wait for HTTP to send INIT,
     // and never apply a late reply to a live session or deliberate restart.
@@ -376,8 +412,8 @@
       const response = await fetch("/zq-video-size.txt", {cache:"no-store", signal:AbortSignal.timeout(1000)});
       if (!response.ok) return;
       const line = await response.text();
-      if (boxSize || lastWindow || !/^00000780 (00000436|00000438) 0000003c\n$/.test(line)) return;
-      reportedHeight = parseInt(line.slice(9,17),16);
+      if (!acceptDisplayReport || boxSize || lastWindow || !/^[0-9a-f]{8} [0-9a-f]{8} 0000003c\n$/.test(line)) return;
+      reportedSize = {w:parseInt(line.slice(0,8),16), h:parseInt(line.slice(9,17),16)};
     } catch {} // Older receiver or a cold start before display negotiation.
   }
   try {
@@ -415,21 +451,22 @@
   }
   const same = (a, b) => !!a && !!b && a.w === b.w && a.h === b.h;
   // A reload can hit the 500 ms INIT fallback before the first session
-  // report. Changing 1078 back to 1080 then restarts a live phone. Only
+  // report. Restoring the normal height then restarts a live phone. Only
   // carry the recovery height across an immediate same-tab navigation.
-  const LIVE_HEIGHT_KEY = "zq.live1078";
+  const LIVE_HEIGHT_KEY = "zq.live" + (display.h - 2);
+  const isRecovery = size => size?.w === display.w && size.h === display.h - 2;
   window.addEventListener("pagehide", () => {
     release();
-    if (!window.__zq?.pairedViews) return;
+    if (!pairedViews) return;
     try {
-      if (ctrl.state === 4 && ctrl.phone === 5 && boxSize?.w === 1920 && boxSize.h === 1078 &&
+      if (ctrl.state === 4 && ctrl.phone === 5 && isRecovery(boxSize) &&
           same(boxSize, sessionSize)) sessionStorage.setItem(LIVE_HEIGHT_KEY, String(Date.now()));
       else sessionStorage.removeItem(LIVE_HEIGHT_KEY);
     } catch {} // storage disabled
   });
   function hasLiveRecoverySize() {
-    if (boxSize) return boxSize.w === 1920 && boxSize.h === 1078;
-    if (sessionSize?.w !== 1920 || sessionSize.h !== 1078) return false;
+    if (boxSize) return isRecovery(boxSize);
+    if (!isRecovery(sessionSize)) return false;
     try {
       const age = Date.now() - Number(sessionStorage.getItem(LIVE_HEIGHT_KEY));
       return age >= 0 && age < 10000;
@@ -455,13 +492,13 @@
     if (!layout || document.hidden || performance.now() < layout.after || !layout.ready()) return;
     const {size, send} = layout;
     layout = null;
-    if (!differentLayout(boxSize, size)) return;
+    if (pairedViews || !differentLayout(boxSize, size)) return;
     requestInit("resize");
     send();
   }
   // Called by the patched bundle with the INIT size it computed (window based,
   // capped and 16-aligned); returns the size to send.
-  function initSize(w, h) {
+  function initSize(w, h, viewportW = w, viewportH = h) {
     startup.init ??= Math.round(performance.now());
     const fresh = pending && performance.now() - pending.at <= REASON_TTL;
     const reason = fresh ? pending.reason : loadReason;
@@ -477,19 +514,25 @@
     // The phone rounds 649 lines to 650. Always request the same even
     // height on first load and on reconnect, including before UPDATE_INFO.
     if (hevc && h % 2) h++;
+    if (hevc && pairedViews) {
+      w = display.w; h = display.h;
+    }
     const win = {w, h};
     const held = boxSize || (ctrl.state === 4 ? sessionSize : null);
     let out;
     if (reason === "restart") {
       // Any size other than the box's makes it restart the session: the
       // window's own size, or 2 px shorter when that is what it holds.
-      out = same(held, win) || !held ? {w, h: h - 2} : win;
-    } else if (reason === "load" && !lastWindow && !boxSize && reportedHeight && hevc &&
-               (ctrl.state === null || [2,3,4].includes(ctrl.state))) {
-      out = {w:1920, h:reportedHeight};
+      const previous = held || lastCarPlayInit;
+      out = same(previous, win) || !previous ? {w, h: h - 2} : win;
+    } else if (reason === "load" && !lastWindow && !boxSize && hevc && PAIRED_RECEIVER &&
+               ctrl.state === 4 && ctrl.phone === 5 && viewProfile(reportedSize?.w, reportedSize?.h)) {
+      out = reportedSize;
     } else if (reason === "load" && !lastWindow && ctrl.state === null &&
                hevc && window.__zq.pairedViews && hasLiveRecoverySize()) {
-      out = {w:1920, h:1078};
+      out = {w, h:h-2};
+    } else if (hevc && pairedViews) {
+      out = reason === "load" && ctrl.state === 4 && viewProfile(held?.w,held?.h) ? held : win;
     } else if ((reason === "resize" && (!same(lastWindow, win) || (hevc && differentLayout(held, win)))) ||
                (hevc && !lastWindow && differentLayout(held, win))) {
       out = win;
@@ -497,11 +540,13 @@
       out = ctrl.state === 4 && held ? held : win;
     }
     boxSize = {w: out.w, h: out.h};
+    lastCarPlayInit = hevc && pairedViews ? boxSize : null;
     lastWindow = win;
     // Until UPDATE_INFO the old picture still uses its original touch bounds.
     if (!hevc || !touchSize) touchSize = boxSize;
-    // For the debug overlay: what the last INIT asked for, and why.
-    window.__zq.lastInit = {w: out.w, h: out.h, window: `${w}x${h}`, reason, state: ctrl.state};
+    // For the Chrome preview: what the last INIT asked for, and why.
+    window.__zq.lastInit = {w: out.w, h: out.h, window: `${w}x${h}`,
+      viewport: `${viewportW}×${viewportH}`, reason, state: ctrl.state};
     return out;
   }
   // Touch clamp bounds (patched bundle ka()): the stream the bundle itself
@@ -519,7 +564,9 @@
         // Clip the old frame at its original scale now, so CSS centering
         // and the touch transform use the same left edge even on a still.
         const canvas = document.querySelector?.(".player-box canvas");
-        const paired = ctrl.phone === 5 && (w === 1920 || w === 1168) && (h === 1080 || h === 1078);
+        const paired = ctrl.phone === 5 && (
+          (w === display.w || w === display.side) && viewProfile(display.w,h) ||
+          w === display.wide.w && h === display.wide.h);
         if (canvas) {
           if (paired) {
             canvas.dataset.zqWidth = String(w);
@@ -547,17 +594,18 @@
   }
 
   window.__zq = {
+    pairedViews,
+    viewProfile,
     // multiplier applied by the player to the window size it requests
     get scale() {
       const el = document.documentElement;
       const h = el.clientHeight || window.innerHeight || 720;
       if (target) return target / h;
-      if (!hd) return 1;
+      if (settings.res !== "hd") return 1;
       const w = el.clientWidth || window.innerWidth || 1280;
-      const up = Math.max(window.devicePixelRatio || 1, HD_MIN_SCALE);
-      return Math.max(1, Math.min(up, Math.sqrt(HD_MAX_PIXELS / (w * h))));
+      return hdScale(w,h);
     },
-    maxh: target || (hd ? HD_MAX_HEIGHT : AUTO_MAX_HEIGHT),
+    maxh: target || (settings.res === "hd" ? HD_MAX_HEIGHT : AUTO_MAX_HEIGHT),
     fps: settings.fps,
     mode: settings.vmode,
     // Before the first phone report, preserve the outstanding control-open INIT.
@@ -582,7 +630,7 @@
     kicks: 0,
     pictureRequests: 0,
   };
-  if (window.__zq.pairedViews) readDisplaySize();
+  if (PAIRED_RECEIVER) void readDisplaySize();
 
   // No-video recovery. After the phone has run a session with no player
   // connected for a while (browser closed, adapter booted before the page
@@ -663,10 +711,12 @@
 
   const CSS = `
     .player-box canvas[data-zq-width]{object-fit:none;object-position:left top}
-    .player-box canvas[data-zq-width="1168"]{width:1168px}
-    .player-box canvas[data-zq-width="1920"]{width:1920px}
-    .player-box canvas[data-zq-height="1080"]{height:1080px}
-    .player-box canvas[data-zq-height="1078"]{height:1078px}
+    .player-box canvas[data-zq-width="${display.w}"]{width:${display.w}px}
+    .player-box canvas[data-zq-width="${display.side}"]{width:${display.side}px}
+    .player-box canvas[data-zq-width="${display.wide.w}"]{width:${display.wide.w}px}
+    .player-box canvas[data-zq-height="${display.h}"]{height:${display.h}px}
+    .player-box canvas[data-zq-height="${display.h-2}"]{height:${display.h-2}px}
+    .player-box canvas[data-zq-height="${display.wide.h}"]{height:${display.wide.h}px}
     /* CarPlay gets every touch: no browser pan/zoom gesture detection on the player */
     .player-box{touch-action:none;user-select:none;-webkit-user-select:none}
     /* match the vendor toolbar buttons (.settings-btn / .refresh-btn): a 30px icon on a gray pill */
@@ -675,27 +725,32 @@
       background:#F0F0F0;color:#6d6d6d;box-shadow:0 2px 4px #0003;-webkit-user-select:none;user-select:none}
     #zq-btn svg{width:30px;height:30px;pointer-events:none}
     /* match the vendor settings card: light surface, gray pills, blue accent */
-    #zq-panel{position:fixed;top:60px;right:8px;z-index:99999;width:300px;padding:18px;border-radius:20px;
+    #zq-panel{position:fixed;top:60px;right:8px;z-index:99999;width:min(340px,calc(100vw - 16px));padding:18px;border-radius:20px;
       background:#fff;color:#222;font:16px system-ui,sans-serif;box-shadow:0 6px 24px #0004;display:none;
       box-sizing:border-box;overflow-y:auto;overscroll-behavior:contain}
     #zq-panel.open{display:block}
-    #zq-panel h4{margin:16px 0 8px;font-size:13px;font-weight:600;color:#8a8a8e;text-transform:uppercase}
+    #zq-panel h4{margin:16px 0 8px;font-size:13px;font-weight:600;color:#555b65;text-transform:uppercase}
     #zq-panel h4:first-child{margin-top:0}
     #zq-panel .row{display:flex;flex-wrap:wrap;gap:8px}
     #zq-panel button{flex:1 0 auto;min-height:44px;padding:0 14px;border-radius:22px;border:0;cursor:pointer;
-      background:#F0F0F0;color:#6d6d6d;font:600 15px system-ui,sans-serif}
+      background:#F0F0F0;color:#414751;font:600 15px system-ui,sans-serif}
+    #zq-panel .resolutions button{flex:1 1 0;min-width:0;padding:6px 2px;line-height:1.3}
+    #zq-panel .resolutions button span{display:block;font-size:12px;font-weight:500}
+    #zq-panel #zq-resolution{margin-top:8px;color:inherit;font-size:14px}
     #zq-panel button.on{background:#105bf1;color:#fff}
     #zq-panel .apply{width:100%;margin-top:16px;background:#105bf1;color:#fff}
-    #zq-panel .info{margin-top:12px;font-size:12px;color:#999;line-height:1.5;overflow-wrap:anywhere}
+    #zq-panel .info{margin-top:8px;font-size:14px;color:#505763;line-height:1.45;overflow-wrap:anywhere}
+    #zq-panel .attribution{margin-top:14px;font-size:12px;text-align:center}
+    #zq-panel details{margin-top:12px;border-top:1px solid #80808040}
+    #zq-panel summary{cursor:pointer;padding:14px 0 10px;font:600 15px system-ui,sans-serif}
+    #zq-panel details h4{margin-top:4px}
+    #zq-panel .stream-info{font-size:13px;font-variant-numeric:tabular-nums}
     /* The browser can theme its own controls. The phone owns map colors. */
     @media (prefers-color-scheme:dark){
       #zq-panel{background:#191b20;color:#f4f6fa}
       #zq-btn,#zq-panel button:not(.on):not(.apply){background:#343840;color:#eef1f6}
       #zq-panel h4,#zq-panel .info{color:#c3c8d1}
     }
-    /* Debug overlay over the CarPlay picture: text only, never takes a touch */
-    #zq-debug{position:fixed;top:8px;right:8px;z-index:99998;pointer-events:none;padding:6px 8px;
-      border-radius:8px;background:#000a;color:#0f0;font:12px/1.35 ui-monospace,monospace;white-space:pre}
   `;
 
   // Box AP radio settings from the read-only CGIs the vendor settings page uses.
@@ -785,44 +840,10 @@
     const timing = interruptedAt != null ? "Reconnecting " + Math.round(performance.now() - interruptedAt) + " ms"
       : lastReconnect != null ? "Last reconnect " + lastReconnect + " ms" : "";
     return [
-      "Requested " + requested + sent + " · Receiving " + (live ? live + " " + (s.size || "") : "waiting"),
+      "Requested " + requested + sent + " · Receiving " + (live ? live + " " + (s.size || "") : "waiting") +
+        (live && s.size && s.canvasSize && s.size !== s.canvasSize ? " · Canvas " + s.canvasSize : ""),
       [NATIVE_HEVC ? nativeReport : "", "Session " + (sessionHistory.join(" → ") || "…"), timing].filter(Boolean).join(" · "),
     ];
-  }
-
-  // Debug overlay text: what the stream is, whether data arrives and whether the
-  // decoder has a key frame to start from (the facts a black screen hinges on).
-  function debugText() {
-    const s = window.__zq.stats;
-    const ago = ms => ms == null ? "?" : ms < 0 ? "never" : `${(ms / 1000).toFixed(1)} s ago`;
-    // Raw control-message fields; their vendor meaning is not established.
-    const box = `session_state ${ctrl.state ?? "?"} · phone ${ctrl.phone ?? "?"} · box mode ${ctrl.boxMode ?? "?"}` +
-      ` · ctrl msg ${ago(ctrl.at ? Math.round(performance.now() - ctrl.at) : -1)}`;
-    if (!s) return [...receiverLines(), box].join("\n");
-    const open = s.sockAgeMs == null || s.sockAgeMs < 0 ? "" : ` ${Math.round(s.sockAgeMs / 1000)} s`;
-    const kb = s.sockBytes == null ? "?" : Math.round(s.sockBytes / 1024);
-    // In page socket mode the worker never sees the socket, so its counters stay 0.
-    const sockLine = settings.sock !== "worker" ? "video socket page (counters need Worker mode)"
-      : `video socket ${["connecting", "open", "closing", "closed"][s.sockState] || "none"}${open}` +
-        ` · opens ${s.sockOpens ?? "?"} · msgs ${s.sockMsgs ?? "?"} · ${kb} KB` +
-        (s.lastClose ? ` · last close ${s.lastClose}` : "");
-    // JPEG frames bypass the decoder: no codec string and no key frames to wait for.
-    const codec = s.jpeg ? "JPEG" : `${codecName(s.codec) || "none"} ${s.codec || ""}`;
-    const key = s.jpeg ? "keyframe n/a (JPEG)" : `keyframe ${s.waiting ? "WAITING" : "ok"}`;
-    return [
-      ...receiverLines(),
-      `codec ${codec} ${s.size || ""}`,
-      `fps ${s.fps} shown / ${s.inFps} in · ${(s.inKbps / 1000).toFixed(1)} Mbps · decode ${s.decodeMs} ms · queue ${s.queue}`,
-      `${key} · video input ${ago(s.inputAgeMs)} · params ${s.params ?? "?"} · keys ${s.keys}`,
-      sockLine,
-      startupLine(),
-      box,
-      `resyncs ${s.resyncs} · gaps ${s.gaps || 0} · picture retries ${window.__zq.pictureRequests} · restarts ${window.__zq.kicks}${s.smooth ? ` · delay ${s.delayMs} ms` : ""}` +
-        ` · mode ${["JPEG", "H.264", "HEVC"][window.__zq.mode]}`,
-      ...(s.error ? [`decoder error ${s.error}`] : []),
-      ...(s.nativeReports ? [`native ×${s.nativeReports}: ${s.nativeReport}`] : []),
-      ...(s.hevcUnsupported ? [HEVC_NOTE] : []),
-    ].join("\n");
   }
 
   function group(title, key, options, draft, render) {
@@ -830,10 +851,19 @@
     h.textContent = title;
     const row = document.createElement("div");
     row.className = "row";
-    for (const [value, label] of options) {
+    if (PAIRED_RECEIVER && key === "res") row.className += " resolutions";
+    for (const [value, label, lines] of options) {
       const b = document.createElement("button");
       b.textContent = label;
-      b.className = String(draft[key]) === String(value) ? "on" : "";
+      if (lines) {
+        const detail = document.createElement("span");
+        detail.textContent = lines;
+        b.setAttribute("aria-label", label + " " + lines);
+        b.append(detail);
+      }
+      const selected = String(draft[key]) === String(value);
+      b.setAttribute("aria-pressed", String(selected));
+      b.className = selected ? "on" : "";
       b.onclick = () => {
         draft[key] = value;
         render();
@@ -844,7 +874,6 @@
   }
 
   function buildUI() {
-    const dpiPanel = null; // replaced by the paired view-area build
     const style = document.createElement("style");
     style.textContent = CSS;
     document.head.appendChild(style);
@@ -887,26 +916,44 @@
         .then(text => { codecError = text.trim(); updateInfo(); })
         .catch(() => {});
     }
+    const preview = document.createElement("div");
+    preview.id = "zq-resolution";
+    preview.className = "info";
+    function previewResolution() {
+      const {clientWidth:w, clientHeight:h} = document.documentElement;
+      if (!w || !h) return;
+      const profile = DISPLAYS.find(p => p.key === draft.res);
+      const index = profile.area(w,h);
+      const area = index === 2 ? profile.wide : index === 1 ? {w:profile.side,h:profile.h} : profile;
+      preview.textContent = `${index ? "Side view" : "Fullscreen"} · ${area.w}×${area.h}`;
+    }
+    const advanced = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.textContent = "Advanced";
+    function diagnostics() {
+      refreshWifi(updateInfo);
+      refreshCodecStatus();
+      refreshDecoderPaths();
+      updateInfo();
+    }
+    advanced.ontoggle = () => { if (advanced.open) diagnostics(); };
     function render() {
+      if (PAIRED_RECEIVER) previewResolution();
       panel.replaceChildren(
-        ...(dpiPanel ? [dpiPanel.root] : group("Resolution", "res", RESOLUTIONS, draft, render)),
+        ...group("Resolution", "res", options, draft, render),
+        ...(PAIRED_RECEIVER ? [preview] : []),
         ...(NATIVE_HEVC ? [] : group("Frame rate", "fps", [[30, "30"], [60, "60"]], draft, render)),
         ...(NATIVE_HEVC ? [] : group("Video", "vmode", [[1, "H.264 (HD)"], [0, "JPEG (compatible)"]], draft, render)),
         ...(NATIVE_HEVC ? [] : group("Playback", "smooth", [[false, "Low latency"], [true, "Smooth"]], draft, render)),
-        ...group("Video socket", "sock", [["worker", "Worker (fast)"], ["page", "Page (stock)"]], draft, render),
-        // The dev proxy forces the overlay on, so the switch would do nothing there.
-        ...(DEV_PROXY ? [] : group("Debug overlay", "debug", [[false, "Off"], [true, "On"]], draft, render)),
       );
       const apply = document.createElement("button");
       apply.className = "apply";
-      apply.textContent = dpiPanel ? "Save all & reload" : "Apply & reload";
-      apply.onclick = async () => {
-        if (apply.disabled) return;
-        if (dpiPanel) {
-          btn.disabled = apply.disabled = panel.inert = true;
-          const confirmed = await dpiPanel.save();
-          btn.disabled = apply.disabled = panel.inert = false;
-          if (!confirmed) return;
+      const unchanged = PAIRED_RECEIVER && draft.sock === settings.sock && draft.res === settings.res;
+      apply.textContent = unchanged ? "Done" : PAIRED_RECEIVER ? "Save all & reload" : "Apply & reload";
+      apply.onclick = () => {
+        if (unchanged) {
+          panel.classList.remove("open");
+          return;
         }
         if (!save(draft)) {
           codecHelp.textContent = "Couldn’t save browser settings. Allow site storage and try again.";
@@ -922,11 +969,24 @@
       codecHelp.textContent = NATIVE_HEVC
         ? "This player always requests HEVC at 60 fps. The phone controls the actual frame rate."
         : "HEVC selection requires the native codec-switch package. Stream stats show the codec currently received.";
-      panel.append(codecHelp, apply, info);
+      const socket = group("Video socket", "sock", [["worker", "Worker (fast)"], ["page", "Page (stock)"]], draft, render);
+      const footer = document.createElement("div");
+      footer.className = "info attribution";
+      footer.append(PROJECT + " · custom, unofficial", document.createElement("br"), PROJECT_URL);
+      if (PAIRED_RECEIVER) {
+        codecHelp.textContent = draft.res !== settings.res
+          ? "Changing resolution may reconnect CarPlay."
+          : "HEVC · Up to 60 fps · Automatic resize";
+        advanced.replaceChildren(summary, ...socket, info);
+        panel.append(codecHelp, advanced, apply, footer);
+      } else {
+        panel.append(...socket, codecHelp, apply, info, footer);
+      }
       updateInfo();
     }
 
     function updateInfo() {
+      if (PAIRED_RECEIVER && !advanced.open) return;
       const info = panel.querySelector(".stream-info");
       if (!info) return;
       const s = window.__zq.stats;
@@ -954,20 +1014,10 @@
         lines.push(`Resyncs ${s.resyncs} · frame gaps ${s.gaps || 0} · socket ${sock}`);
       }
       lines.push(startupLine());
-      lines.push(`${PROJECT} · custom, unofficial`);
-      lines.push(PROJECT_URL);
       info.replaceChildren(...lines.flatMap((l, i) => (i ? [document.createElement("br"), l] : [l])));
-    }
-    // Optional overlay on the CarPlay picture. Text changes once per second, so it
-    // costs one small repaint per second; the video itself is drawn in the worker.
-    const overlay = settings.debug ? document.createElement("div") : null;
-    if (overlay) {
-      overlay.id = "zq-debug";
-      document.body.append(overlay);
     }
     setInterval(() => {
       if (panel.classList.contains("open")) updateInfo();
-      if (overlay) overlay.textContent = debugText();
     }, 1000);
 
     // Keep taps on our controls away from the CarPlay touch handlers.
@@ -976,28 +1026,28 @@
         el.addEventListener(t, e => e.stopPropagation());
       }
     }
+    function positionPanel() {
+      // Keep the scrollable panel on screen when returning to side view.
+      const r = btn.getBoundingClientRect();
+      const w = panel.offsetWidth || 300;
+      const left = Math.max(8, Math.min(r.right - w, window.innerWidth - w - 8));
+      panel.style.right = "auto";
+      panel.style.left = `${Math.round(left)}px`;
+      const top = Math.max(8, Math.round(Math.min(r.bottom + 8, window.innerHeight - 128)));
+      panel.style.top = `${top}px`;
+      panel.style.maxHeight = `${Math.max(120, window.innerHeight - top - 8)}px`;
+    }
+    window.addEventListener("resize", () => {
+      if (!panel.classList.contains("open")) return;
+      positionPanel();
+      if (PAIRED_RECEIVER) previewResolution();
+    });
     btn.onclick = () => {
       render();
       const open = !panel.classList.contains("open");
-      if (open) {
-        // Anchor the panel under the button, clamped to stay on-screen.
-        const r = btn.getBoundingClientRect();
-        const w = panel.offsetWidth || 300;
-        const left = Math.min(Math.max(8, r.right - w), window.innerWidth - w - 8);
-        panel.style.right = "auto";
-        panel.style.left = `${Math.round(left)}px`;
-        const top = Math.round(Math.min(r.bottom + 8, window.innerHeight - 8));
-        panel.style.top = `${top}px`;
-        // Short windows: scroll inside the panel instead of cutting it off.
-        panel.style.maxHeight = `${Math.max(120, window.innerHeight - top - 8)}px`;
-      }
+      if (open) positionPanel();
       panel.classList.toggle("open", open);
-      if (open) {
-        dpiPanel?.refresh();
-        refreshWifi(updateInfo);
-        refreshCodecStatus();
-        refreshDecoderPaths();
-      }
+      if (open && (!PAIRED_RECEIVER || advanced.open)) diagnostics();
     };
     document.body.append(panel); // the button lives in the vendor toolbar (see sync)
 

@@ -111,8 +111,7 @@ def make_handler(args):
             if path in LOCAL_FILES:
                 data = LOCAL_FILES[path].read_bytes()
                 if path == player_patches.SETTINGS_SCRIPT:
-                    patches = [("dev proxy: debug overlay always on", "const DEV_PROXY = false;",
-                                "const DEV_PROXY = true;", 1)]
+                    patches = []
                     native = box_native_hevc()
                     print(f"-> {path}: box native HEVC {'yes' if native else 'no'}", file=sys.stderr)
                     if native:

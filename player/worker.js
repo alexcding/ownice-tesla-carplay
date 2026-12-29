@@ -290,6 +290,9 @@ function inspect(data) {
 
 function draw(source, w, h) {
   if (!ctx) return;
+  // Track the decoded frame independently of the visible view-area crop.
+  stats.frameWidth = w;
+  stats.frameHeight = h;
   const cw = frameDimen.w || w;
   const ch = frameDimen.h || h;
   if (canvas.width !== cw || canvas.height !== ch) {
@@ -427,6 +430,7 @@ function onDecoded(frame) {
 }
 
 function closeDecoder() {
+  stats.frameWidth = stats.frameHeight = 0;
   for (const [timer, {frame}] of pending) {
     clearTimeout(timer);
     frame.close();
@@ -854,7 +858,8 @@ setInterval(() => {
     nativeReport: stats.nativeReport || "",
     nativeReports: stats.nativeReports || 0,
     hevcUnsupported,
-    size: canvas ? `${canvas.width}x${canvas.height}` : "",
+    size: stats.frameWidth ? `${stats.frameWidth}x${stats.frameHeight}` : "",
+    canvasSize: canvas ? `${canvas.width}x${canvas.height}` : "",
   });
   stats.inFrames = 0;
   heldMs = paced = 0;
@@ -883,7 +888,7 @@ self.addEventListener("message", ({data: msg}) => {
     case "Drag":
       // Cover the final motion coming back from the phone. Expire
       // automatically even if pointer capture or the page disappears.
-      if (msg.generation === renderGeneration) dragUntil = performance.now() + 160;
+      if (msg.generation === renderGeneration) dragUntil = performance.now() + (msg.early ? 120 : 160);
       break;
     case "WsOpen":
       openSocket(msg.sock, msg.url);

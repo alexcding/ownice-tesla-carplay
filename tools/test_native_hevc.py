@@ -6,6 +6,7 @@ code is never run beyond the explicitly patched instruction windows. Tests
 exercise actual compiled ARM payloads at two independent library load bases.
 """
 import argparse
+import itertools
 import json
 from pathlib import Path
 import random
@@ -59,6 +60,8 @@ FLAG = "/data/local/tmp/zq_hevc"
 MODE_FILE = "/data/local/tmp/local_is_h264"
 CODEC_STATUS = "/usr/z-loader/zjinnova/web/zq-codec.txt"
 DPI_FILE = "/usr/z-loader/zjinnova/web/zq-dpi.txt"
+PAIRED_DISPLAY = "/dev/zq-paired-display"
+CONTROLLER_TRACE = "/usr/z-loader/zjinnova/web/zq-controller.txt"
 DIAG_ROOT = "/usr/z-loader/zjinnova/web/zq-video-"
 REPORT_UUID = b"ownice-zq-diag01"
 DIAG_FILES = {k: DIAG_ROOT + k + ".txt" for k in ("request", "phone", "sender", "output")}
@@ -204,8 +207,8 @@ class Machine:
         if name == "fopen":
             path, mode = self.cstring(a[0]), self.cstring(a[1])
             self.file_calls.append((name, path, mode))
-            assert path in (FLAG, CODEC_STATUS, DPI_FILE, DPI_FILE+".tmp", DIAG_ROOT+"area.txt",
-                            DIAG_ROOT+"size.txt", *DIAG_FILES.values()) and mode in ("r", "w")
+            assert path in (FLAG, CODEC_STATUS, DPI_FILE, DPI_FILE+".tmp", PAIRED_DISPLAY, DIAG_ROOT+"area.txt",
+                            DIAG_ROOT+"size.txt", CONTROLLER_TRACE, *DIAG_FILES.values()) and mode in ("r", "w")
             if self.fail_open or (mode == "r" and path not in self.files): return 0
             if mode == "w": self.files[path] = b""
             handle = self.allocate(bytes(16)); self.handles[handle] = path
@@ -214,7 +217,7 @@ class Machine:
             self.handles.pop(a[0])
             return -1 if self.fail_close else 0
         if name in ("unlink", "remove"):
-            path = self.cstring(a[0]); assert path in (FLAG, CODEC_STATUS, DPI_FILE+".tmp", *DIAG_FILES.values())
+            path = self.cstring(a[0]); assert path in (FLAG, CODEC_STATUS, DPI_FILE+".tmp", PAIRED_DISPLAY, *DIAG_FILES.values())
             self.file_calls.append((name, path))
             if self.fail_unlink or path not in self.files: return -1
             del self.files[path]; return 0
@@ -464,6 +467,10 @@ class NativeHEVCTests(unittest.TestCase):
             def check(dpi, width=1920, height=1080):
                 receiver.put32(frame+4, 60, height, width)
                 receiver.run(0x59038, (0,0,0,0,0,0,0,frame), boundary=base+0x59080)
+                self.assertEqual(PAIRED_DISPLAY in files,
+                                 (width,height) in ((1920,1080),(1920,1078),(1280,720),(1280,718),
+                                                    (1184,920),(1184,918),(2304,1296),(2304,1294),
+                                                    (2560,1440),(2560,1438)))
                 self.assertEqual(files.pop(DIAG_ROOT+"size.txt"),
                                  f"{width:08x} {height:08x} 0000003c\n".encode())
                 self.assertEqual(receiver.get32(frame+4, 3), (60, height, width))
@@ -471,20 +478,30 @@ class NativeHEVCTests(unittest.TestCase):
                                  (height*254//(10*dpi), width*254//(10*dpi)))
                 self.assertFalse(receiver.handles)
             check(120)
+            check(120, 848, 782)
             for dpi in (100, 120, 140, 160):
                 save(0x5b000000 | dpi << 8)
                 self.assertEqual(files, {DPI_FILE: f"{dpi}\n".encode()})
                 check(dpi)
                 check(dpi, height=1078)
-                check(120, height=1076)
-                check(120, 1280)
+                check(dpi, height=1076)
+                for w,h in ((1184,920),(2304,1296),(2560,1440)):
+                    check(dpi,w,h)
+                    check(dpi,w,h-2)
+                    check(dpi,w,h-4)
+                check(dpi, 1280, 720)
+                check(dpi, 1280, 718)
+                check(dpi, 1280, 1080)
+                check(dpi, 848, 782)
+                check(dpi, 848, 780)
+                check(120, 128, 128)
             for word in (0x5b000000, 0x5b00ff00, 0x5b016400):
                 save(word)
                 check(160)
             for failure in ("fail_persist", "fail_close", "fail_open"):
                 setattr(sender, failure, True)
                 save(0x5b006400)
-                self.assertEqual(files, {DPI_FILE:b"160\n"})
+                self.assertEqual(files, {DPI_FILE:b"160\n", PAIRED_DISPLAY:b""})
                 setattr(sender, failure, False)
             for bad in (b"", b"140", b"140\n!", b"170\n", b"000\n"):
                 files[DPI_FILE] = bad
@@ -524,7 +541,13 @@ class NativeHEVCTests(unittest.TestCase):
 
     def test_view_area_declaration_and_event(self):
         self.require_views()
-        for base, height in ((0,1080), (0,1078), (0x18000000,1080), (0x18000000,1078)):
+        profiles = {720:(1280,784), 920:(1184,1184), 1080:(1920,1168),
+                    1296:(2304,1408), 1440:(2560,1552)}
+        wide = {1920:(1184,920), 2304:(1424,1106), 2560:(1584,1230)}
+        for base, nominal, delta in itertools.product((0,0x18000000), profiles, (0,2)):
+            height = nominal - delta
+            vertical = nominal == 920
+            full, side = profiles[nominal]
             m = Machine("libAirPlay.so", base, {FLAG:b""})
             m.uc.reg_write(UC_ARM_REG_FPEXC, 1 << 30)
             boolean = m.object("bool", True)
@@ -537,49 +560,85 @@ class NativeHEVCTests(unittest.TestCase):
                 m.put32(m.top + 0x10ec, *range(8), m.stop | 1)
                 self.assertEqual(m.run(0xf944, (0, 0, 0, 0, info)), info)
                 return fields, info
-            fields, info = declare(1920)
+            def setup_features():
+                response = m.object("dict", {})
+                out = m.allocate(bytes(4))
+                m.run(0x1c650, (0, 0, 0, out), [0] * 8 + [response], boundary=base + 0x1c656)
+                features = m.objects[m.objects[response][1]["enabledFeatures"]][1]
+                result = [m.string(x) for x in features]
+                m.release(response)
+                return result
+            display = Machine("libzlink-main.so", base, m.files)
+            display.uc.reg_write(UC_ARM_REG_FPEXC, 1 << 30)
+            frame = display.allocate(bytes(0x40))
+            def configure(w,h):
+                display.put32(frame+4, 60, h, w)
+                display.run(0x59038, (0,0,0,0,0,0,0,frame), boundary=base+0x59080)
+            configure(full,height)
+            self.assertEqual(setup_features(), ["hevc", "viewAreas"])
+            fields, info = declare(full)
+            self.assertEqual(setup_features(), ["hevc", "viewAreas"])
             value = lambda ptr: m.objects[ptr][1]
             self.assertEqual(value(fields["type"]), 110)
             self.assertEqual(fields["viewAreaTransitionControl"], boolean)
             self.assertEqual(value(fields["initialViewArea"]), 0)
-            self.assertEqual(value(value(fields["adjacentViewAreas"])[0]), 1)
+            dimensions = [(full,height),(side,666 if vertical else height)]
+            if full in wide:
+                dimensions.append(wide[full])
+            self.assertEqual([value(x) for x in value(fields["adjacentViewAreas"])], list(range(1,len(dimensions))))
             areas = value(fields["viewAreas"])
-            self.assertEqual(len(areas), 2)
-            for i, w in enumerate((1920,1168)):
+            self.assertEqual(len(areas), len(dimensions))
+            for i, (w,h) in enumerate(dimensions):
                 area = value(areas[i])
                 self.assertNotIn("viewAreaTransitionControl", area)
                 self.assertEqual(value(area["safeArea"])["drawUIOutsideSafeArea"], boolean)
                 for rect in (area, value(area["safeArea"])):
                     self.assertEqual([value(rect[k]) for k in ("originXPixels","originYPixels","widthPixels","heightPixels")],
-                                     [0,0,w,height])
+                                     [0,0,w,h])
             m.release(info)
             m.release(boolean)
             hdr = m.allocate(bytes(256))
-            other = 1078 if height == 1080 else 1080
-            for origin,width,h,area_h,expected in [
-                (0,1920,height,height,1), (1,1168,height,height,1),
-                (0,1168,other,other,1), (0,1168,height,other,1),
-                (0,0,height,height,1), (0,1168,height,height,1168),
-            ]:
-                m.uc.mem_write(hdr+0x58, struct.pack("<8f",1920,h,0,0,origin,0,width,area_h))
+            other = nominal - 2 + delta
+            ww, wh = wide.get(full,(1184,920))
+            cases = [
+                (0,1184,height,height,height), (1,1184,height,666,1),
+                (0,1184,other,666,1), (0,1184,height,664,1),
+                (0,1168,height,666,1), (0,1184,height,666,666),
+            ] if vertical else [
+                (0,full,height,height,1), (1,side,height,height,1),
+                (0,side,other,other,1), (0,side,height,other,1),
+                (0,1168 if side==784 else 784,height,height,1),
+                (0,0,height,height,1), (0,side,height,height,side),
+                (1,ww,height,wh,1), (0,ww,height,wh-2,1), (0,ww,other,wh,1),
+                (0,ww-16,height,wh,1), (0,ww,height,wh,ww if full in wide else 1),
+            ]
+            for origin,width,h,area_h,expected in cases:
+                m.uc.mem_write(hdr+0x58, struct.pack("<8f",full,h,0,0,origin,0,width,area_h))
                 m.run(0x20f78, (0,0,0,123,hdr), boundary=base+0x20f7c)
                 self.assertEqual(m.uc.reg_read(UC_ARM_REG_R3),123)
-                self.assertEqual(m.uc.reg_read(UC_ARM_REG_S0),0x44f00000)
+                self.assertEqual(m.uc.reg_read(UC_ARM_REG_S0),struct.unpack("<I",struct.pack("<f",full))[0])
                 self.assertEqual(m.run(0x1dd50, (1234,0,0x5a800100)),expected)
                 self.assertFalse(m.commands)
-            for index in (1,0):
+            if full not in wide:
+                self.assertEqual(m.run(0x1dd50, (1234,0,0x5aa20000)),0xfffffffe)
+                self.assertFalse(m.commands)
+            for index in reversed(range(len(dimensions))):
                 m.force_error = -7 if index == 0 else 0
-                self.assertEqual(m.run(0x1dd50, (1234,0,0x5a220000 | index<<8)), m.force_error & 0xffffffff)
+                word = 0x5a220000 | (0x800000 if index==2 else index<<8)
+                self.assertEqual(m.run(0x1dd50, (1234,0,word)), m.force_error & 0xffffffff)
                 self.assertEqual(m.commands.pop(), (1234, {"type":"updateViewArea", "params":{
-                    "uuid":"display-id", "viewAreaIndex":index, "animationDurationMillis":300,
-                    "adjacentViewAreas":[1-index]}}, 0, 0))
+                    "uuid":"display-id", "viewAreaIndex":index, "animationDurationMillis":0 if vertical else 300,
+                    "adjacentViewAreas":[i for i in range(len(dimensions)) if i != index]}}, 0, 0))
                 self.assertEqual(m.uc.reg_read(UC_ARM_REG_SP), m.top)
             self.assertEqual(m.run(0x1dd50, (1234,0,0x5a800100)), 1)
             fields,info = declare(1920, 1076)
             self.assertNotIn("viewAreas",fields)
             m.release(info)
-            fields,info = declare(1280)
+            configure(848,782)
+            self.assertEqual(setup_features(), ["hevc"])
+            fields,info = declare(848, 782)
             self.assertNotIn("viewAreas",fields)
+            self.assertEqual(setup_features(), ["hevc"])
             m.release(info)
             self.assertEqual(m.run(0x1dd50, (1234,0,0x5a000100)), 0xfffffffe)
             self.assertFalse(m.commands)
@@ -623,6 +682,86 @@ class NativeHEVCTests(unittest.TestCase):
                 self.assertEqual(m.get32(ctx + 0x6c), (0,))
                 self.assertEqual(m.uc.mem_read(ctx + 0x48, 1)[0], 0 if mode in (1, 2) else 1)
                 self.assertEqual(m.focus_changes, [] if mode in (1, 2) else [(ctx, 1)])
+                self.assertEqual(m.uc.reg_read(UC_ARM_REG_SP), m.top)
+
+    def test_controller_trace_preserves_calls_and_reports_only_flags(self):
+        manifest = json.loads((BUILD / "libzlink-main.so.build/manifest.json").read_text())
+        if not manifest.get("trace_controller"):
+            self.skipTest("controller trace only")
+        for base in (0, 0x18000000):
+            m = Machine("libzlink-main.so", base)
+            original_api = m.api
+            m.put32(base+0xf1114, 123, 456, 789, 999)
+            m.put32(base+0xf1270, 0)
+            args, stack = [1, 2, 3, 4], (5, 6)
+            calls = []
+            def api(name, a, sp):
+                if name in ("fopen", "fwrite", "fclose"):
+                    return original_api(name, a, sp)
+                self.assertEqual((a, sp, m.get32(sp, 2)), (args, m.top, stack))
+                calls.append(name)
+                return 77
+            m.api = api
+            def observe(site, name):
+                self.assertEqual(m.run(site, args, stack, boundary=base+site+4), 77)
+                self.assertEqual(calls, [name])
+                calls.clear()
+                self.assertEqual(m.preserved(), list(range(0x11110004, 0x1111000c)))
+            observe(0x5a238, "CarPlayControlClientStart")
+            observe(0x5c458, "pack_wireless_CarPlayStartSession")
+            observe(0x59bb8, "cp_link_success_cb")
+            self.assertNotIn(CONTROLLER_TRACE, m.files)
+            observe(0x4f2a2, "zlink_stop")
+            self.assertEqual(m.files[CONTROLLER_TRACE], b"0000000f 00000000 0000001c\n")
+            observe(0x59d94, "CarPlayControlClientConnect")
+            observe(0x59d94, "CarPlayControlClientConnect")
+            observe(0x59e64, "CFArrayRemoveValueAtIndex")
+            m.put32(base+0xf1270, 1)
+            m.put32(base+0xf1118, 0)
+            observe(0x4f2a2, "zlink_stop")
+            self.assertEqual(m.files[CONTROLLER_TRACE], b"0000000d 00000001 0000001f\n")
+
+    def test_wifi_reply_resumes_only_the_first_wireless_request(self):
+        manifest = json.loads((BUILD / "libzlink-main.so.build/manifest.json").read_text())
+        if not manifest.get("fast_wifi_info"):
+            self.skipTest("wireless readiness build only")
+        for base in (0, 0x18000000):
+            m = Machine("libzlink-main.so", base)
+            ready = base + 0xf2f70
+            ctx = m.allocate(bytes(0xd00))
+            frame = m.allocate(bytes(32))
+            args = [0]*7 + [frame]
+            m.put32(frame+4, ctx)
+            m.put32(frame+20, 0x23456789)
+            for offset in (0xb06, 0xb26, 0xb46):
+                m.uc.mem_write(ctx + offset, b"x")
+                self.assertEqual(m.run(0x4e658, args, boundary=base+0x4e65c), 0x23456789)
+                self.assertEqual(m.uc.reg_read(UC_ARM_REG_R1), 0)
+                self.assertEqual(m.get32(ready), (ctx if offset == 0xb46 else 0,))
+
+            for caller, attempt, reply in [(0x38f6d,20,2), (0x38f6d,20,None),
+                                           (0x38f6d,19,None), (0x39007,20,None)]:
+                fast = caller == 0x38f6d and attempt == 20
+                m.put32(frame+12, attempt, 0, base+caller)
+                m.put32(ready, ctx)  # stale reply
+                calls = []
+                def api(name, a, sp):
+                    calls.append(name)
+                    if name == "usleep":
+                        self.assertEqual(a[0], 20000)
+                        if len(calls)-1 == reply:
+                            m.put32(ready, ctx)
+                    else:
+                        self.assertEqual(name, "north_control_request_wifi_send")
+                        if fast:
+                            self.assertEqual(m.get32(ready), (0,))
+                            m.put32(ready, ctx+1)  # another context cannot wake us
+                    return 0
+                m.api = api
+                m.run(0x37d74, args, boundary=base+(0x37d7e if fast else 0x37d78))
+                self.assertEqual(calls, ["north_control_request_wifi_send"] +
+                                 ["usleep"]*((reply or 50) if fast else 0))
+                self.assertEqual(m.uc.reg_read(UC_ARM_REG_R7), frame)
                 self.assertEqual(m.uc.reg_read(UC_ARM_REG_SP), m.top)
 
     def require_diagnostics(self):
@@ -895,8 +1034,8 @@ class NativeHEVCTests(unittest.TestCase):
             self.assertEqual(m.uc.reg_read(UC_ARM_REG_SP), m.top)
             self.assertEqual(m.preserved(), [0x11110000 + i for i in range(4, 12)])
             values = m.objects[m.objects[response][1]["enabledFeatures"]][1]
-            views = json.loads((BUILD / "libAirPlay.so.build/manifest.json").read_text()).get("view_areas")
-            self.assertEqual([m.string(x) for x in values], ["hevc","viewAreas"] if views else ["hevc"])
+            # SETUP before any display declaration has no confirmed areas.
+            self.assertEqual([m.string(x) for x in values], ["hevc"])
             m.release(response)
             self.assertTrue(all(o[2] == 0 for o in m.objects.values()))
 

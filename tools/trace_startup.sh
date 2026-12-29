@@ -4,7 +4,11 @@
     trace=/usr/z-loader/zjinnova/web/zq-startup.txt
     read -r now _ < /proc/uptime || exit 0
     early=0; [ -f /dev/zq-bt-early ] && early=1
-    echo "$now launcher early_bt=$early" > "$trace" || exit 0
+    retry=stock
+    for pid in $(pidof gocsdk 2>/dev/null); do
+        if [ "$(readlink /proc/"$pid"/exe 2>/dev/null)" = /run/zq-bt/gocsdk ]; then retry=1; fi
+    done
+    echo "$now launcher early_bt=$early bt_retry=$retry" > "$trace" || exit 0
     previous=
     count=0
     while [ "$count" -lt 120 ]; do

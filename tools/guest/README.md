@@ -1,5 +1,47 @@
 # Local receiver and first-frame tests
 
+## Automated Chrome checks without a device
+
+Follow the [one-time setup](../../README.md#chrome-sanity-checks), then run
+`node tools/test_chrome.cjs` for the quick checks or
+`node tools/test_chrome.cjs --full` for all cases. Each case runs in an
+isolated Chrome profile using loopback sockets. The fixture reads the stock
+archive and applies the current player patches in memory. To run the individual
+commands below with the same local dependency, first run
+`export NODE_PATH="$PWD/build/chrome/node_modules"` from the repository root.
+
+### Watch a simulated cold boot in Chrome
+
+Run `node tools/test_chrome.cjs --show-boot` and keep the temporary window
+visible. The left column records progress. The player should show a colored
+test pattern, lose its connection, then display a solid blue picture. Chrome
+checks the canvas pixels, HEVC codec, stream size and side-view touch bounds.
+The window closes six seconds after the result.
+
+For unattended checks use `node tools/test_chrome.cjs --boot`. The full
+suite includes the same three cases.
+
+| Case | What Chrome checks |
+|---|---|
+| Cold boot | Wait for a simulated station to join, retry two refused control connections, then wait through a 5.6-second phone startup without restarting the session. |
+| Already connected | Load the player with an active session and show the first picture using one INIT. |
+| Connection loss | Drop all player sockets, refuse one reconnect and verify a new blue frame with the original resolution and touch bounds. |
+
+The cold case starts the patched Wi-Fi script in a scratch directory with
+stubbed radio, DHCP and access point commands. Chrome can load the player
+only after the script observes association. The receiver and phone use local
+WebSockets. Test durations include artificial waits. They cannot establish
+real boot time, radio width, DHCP lease timing or iPhone pairing performance.
+
+### Check settings and layout changes
+
+Use `node tools/test_view_areas.cjs --source --switch --fresh` to select
+Native 1080p → Medium 1296p → High 1440p → Native and verify the decoded
+size and touch bounds after each real page reload. Changing presets can
+reconnect a real phone. Within a preset, side view and fullscreen should
+share one stream. Add `--medium` or `--high` to the basic `--source`
+test to exercise those layouts directly.
+
 ## Preview the paired browser source without packaging
 
 With a matching view-area receiver installed and the Mac on the adapter's
@@ -23,6 +65,17 @@ outside these measurements. Run
 without a device. The fixture pauses video before the last gesture and
 resumes 40 ms after receiving its release.
 
+Use `node tools/test_view_areas.cjs --source --warm --fps60 --timing`
+to delay the first session message by 800 ms. A display report alone
+must leave the 500 ms INIT fallback armed. With `--stale-phone`, another
+projection mode arrives after 250 ms and should get one 1280×720 INIT.
+Old 720p settings migrate to Native. The tests cover the lower-left launcher,
+slider coordinates, stale reports and the removed overlay preference.
+**Done** closes the panel. **Advanced** contains the video socket and live
+statistics. Preset and socket changes use **Save all & reload**.
+Use `--dynamic`, `--views720` or `--side-first`
+only with older archives that still offer those modes.
+
 For the simulated receiver, run `node tools/test_view_areas.cjs --source`
 with one of `--stalled-layout`, `--wake-on-layout`, `--delayed-info`,
 `--slow-state`, `--other-browser`, `--cold-socket`, `--recover`, `--fps60` or `--burst`.
@@ -33,14 +86,17 @@ Pass an older package in place of `--source` to measure its default playback.
 Combine `--burst --timing` to stop the fixture after motion and verify the
 overlay reports zero new frames separately from the last motion sample.
 The headless fixture cannot measure physical display refresh or radio retries.
-The other-browser fixture starts with 1080 lines in local storage and
-a 1078-line receiver report. It requires a single 1920×1078/60 INIT.
+The other-browser fixture starts with the nominal height in local storage and
+a receiver report two lines shorter. Native requires one 1920×1078/60 INIT.
 The cold socket fixture reports STARTING before STARTED,
 acknowledges the layout and returns video only on the second video socket.
 It checks that the player sends just one INIT. The recovery fixture starts
 in STARTED and stays silent until the player requests a different size.
+Use `--recover-twice` to simulate END followed by STARTED 13 seconds later
+without UPDATE_INFO or video. The Native requests must alternate
+1080 → 1078 → 1080 before the receiver returns the first picture.
 The delayed-info fixture holds back both UPDATE_INFO and video until the
-player requests a layout. The slow-state fixture reloads a 1920×1078
+player requests a layout. The slow-state fixture reloads a recovery-height
 session and delays the new control report for one second. Both pages
 must request the same size to avoid restarting the phone.
 These tests require Chrome, the Node ws module, ffmpeg with libx265, unzip
@@ -165,12 +221,58 @@ to the adapter's three TLS WebSockets at www.zbox.link. Use one player at a time
 Different localhost ports have separate remembered sizes. Switching can restart
 the phone session. The USB monitor uses http://127.0.0.1:19115/player.html?timing.
 
+Run `node tools/test_view_areas.cjs --source --cold-socket`
+to simulate a cold start with a silent first video connection.
+Add `--warm` to simulate attaching to an existing session. Both cases
+must reopen only the video socket and keep the requested size.
+
+Use `--unaligned --fps60 --timing` for 833×781 and 1905×1079 CSS
+windows. On Native, Chrome must center the 1168×1080 and 1920×1080 pictures
+and send the expected slider positions in each direction.
+
 For a controlled live test open http://127.0.0.1:19116/layouts.html on
-Wi-Fi. The buttons change a single player viewport between 848×782 and
-1920×1080. The surrounding page scales to the Mac window. The timer measures
+Wi-Fi. The buttons change a single player viewport between 1184×920 and
+1920×1080. The side size estimates a 1× window from a
+[reported 773×601 window at 1.53×](https://www.reddit.com/r/TeslaBrowserApps/comments/1vk5trz/comment/19t3oyo9te7gh/)
+rounded for the encoder. Tesla software and window layouts vary. The
+in-car player reads its own viewport. The surrounding page scales to the Mac window. The timer measures
 when the requested canvas size is visible. Check the decoded dimensions and
 codec in the title too. A layout change can interrupt CarPlay for many seconds.
 Use `/player.html?timing` instead to follow the actual browser window.
+
+On either Wi-Fi preview port, `/layouts.html?full` starts fullscreen.
+`?side=848x780` specifies another side viewport. The current player
+selects the view automatically within each resolution preset. The preview overrides `?views`,
+`?views720` and `?viewsside` apply only to older packages.
+
+The timing panel separates decoded dimensions from the visible canvas.
+Subtract the initial video socket byte and frame counts from the final
+counts on the same socket. A reconnect resets them. The bytes include
+WebSocket message payloads and exclude TLS, network headers and phone traffic.
+
+To measure both directions automatically, close other live players on the
+Mac first. A second client can request its own dimensions between runs.
+The test uses `lsof` to check for existing Mac connections to the three
+adapter ports before launching Chrome. This check cannot see other devices
+or a connection opened after the test starts.
+The following test uses an isolated Chrome profile and the real paired phone.
+It changes the live display and may interrupt CarPlay. Run it only on an
+authorized adapter while parked, with the Mac on its Wi-Fi. Supply the
+matching installed package and set `CHROME` if needed.
+
+```sh
+python3 -I tools/guest/live_resize.py build/runtime/stock.zip path/to/installed.zip --live-wifi --fast
+```
+
+Older archives support `--side-first` to check a continuous 1184×920 stream.
+Both transitions require an iPhone configuration match. Each phase checks
+the lower-left launcher, two edges and slider coordinates by hit testing.
+No pointer events are sent to the phone. Omitting both options uses the package default. The test checks 1184×920 → 1920×1080 →
+1184×920, including the touch bounds and decoded dimensions. The fast test
+expects the nominal 1080-line stream and fails if the player reconnects,
+sends another INIT or reports a resync during the two transitions. A
+1078-line recovery stream requires a separate test. The 40 ms sampler
+records canvas dimensions and visibility, not physical display latency.
 
 The overlay reads the adapter's fixed `/zq-native.txt` endpoint every five
 seconds while visible. Reported stops are the latest logged since installation,

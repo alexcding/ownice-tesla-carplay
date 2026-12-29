@@ -14,10 +14,17 @@ iframe{border:0;position:absolute;top:50%;left:50%;transform-origin:center}
 <header><strong>CarPlay preview</strong>
 <button aria-pressed="true">Side window</button><button aria-pressed="false">Fullscreen 16:9</button>
 <output>Connecting</output></header>
-<main><iframe width="848" height="782" src="/player.html?timing" title="Live player"></iframe></main>
+<main><iframe width="1184" height="920" title="Live player"></iframe></main>
 <script>
 const player=document.querySelector("iframe"),stage=document.querySelector("main");
 const buttons=document.querySelectorAll("button"),statusLine=document.querySelector("output");
+// Reproduce a measured CSS viewport without editing the player.
+const params=new URLSearchParams(location.search);
+const size=/^(\d{3,4})x(\d{3,4})$/.exec(params.get("side"));
+if(size && +size[1]>=320 && +size[1]<=2560 && +size[2]>=240 && +size[2]<=1440){
+  player.width=size[1];player.height=size[2];
+}
+const side=[player.width,player.height];
 function fit(){
   const scale=Math.min(stage.clientWidth/player.width,stage.clientHeight/player.height);
   player.style.transform="translate(-50%,-50%) scale("+scale+")";
@@ -28,9 +35,18 @@ buttons.forEach((button,i)=>button.onclick=()=>{
   if(button.getAttribute("aria-pressed")==="true")return;
   buttons.forEach(b=>b.setAttribute("aria-pressed",String(b===button)));
   start=performance.now(); elapsed=null;
-  player.width=i?1920:848;player.height=i?1080:782;
+  player.width=i?1920:side[0];player.height=i?1080:side[1];
+  if(i)params.set("full","1");else params.delete("full");
+  history.replaceState(null,"",location.pathname+(params.size?"?"+params:""));
   fit();
 });
+if(params.has("full")) {
+  buttons[1].click();
+  start=null;
+}
+player.src=params.has("viewsside") ? "/player.html?viewsside" :
+  params.has("views720") ? "/player.html?views720" :
+  params.has("views") ? "/player.html?views" : "/player.html?timing";
 setInterval(()=>{
   const doc=player.contentDocument;
   if(!doc)return;
@@ -40,9 +56,15 @@ setInterval(()=>{
   const target=w+"×"+h;
   const stream=active?canvas.width+"×"+canvas.height:"waiting";
   const time=start==null?0:Math.round(performance.now()-start);
-  const area=player.contentWindow.__zq?.areaStatus || "";
-  const sourceHeight=player.contentWindow.__zq?.touchBounds()?.h || 1080;
-  const expected=(area && w==="848" ? 1168 : 1920)+"×"+sourceHeight;
+  const z=player.contentWindow.__zq;
+  const area=z?.areaStatus || "";
+  const sourceHeight=z?.lastInit?.h || 1080;
+  const init=z?.lastInit;
+  const profile=z?.viewProfile?.(init?.w,init?.h);
+  const expected=z?.dynamic ? (init?.viewport===target ? init.w+"×"+init.h : null)
+    : profile?.landscape ? profile.w+"×"+(profile.area(w,h) ? profile.landscape : init.h)
+    : profile?.area?.(w,h)===2 ? profile.wide.w+"×"+profile.wide.h
+    : (area && (profile?.area ? profile.area(w,h)===1 : w/h<1.4) ? profile?.side ?? 1168 : profile?.w ?? 1920)+"×"+sourceHeight;
   const fallback=/unconfirmed|unsent|rejected/.test(area);
   if(start!=null && stream===expected && active)elapsed??=time;
   statusLine.textContent="Window "+target+"  ·  Canvas "+stream+(area?"  ·  "+area:"")+

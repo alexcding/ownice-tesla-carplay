@@ -157,7 +157,7 @@ def getter(name, symbol, dereference=False):
 
 
 def payload(elf, name, directory, diagnostics=False, keep_video_focus=False, view_areas=False, frame_timing=False,
-            prewarm_carplay=False, fast_touch=False):
+            prewarm_carplay=False, fast_touch=False, fast_wifi_info=False, trace_controller=False):
     base = align(max(p[2] + p[5] for p in elf.ph if p[0] == 1))
     asm = ".syntax unified\n.thumb\n.text\n"
     cfiles, patches = [], []
@@ -445,6 +445,74 @@ zq_diag_write_entry:
                     "zj__control__input__init zj__control__input__get_packed_size "
                     "zj__control__input__pack send close"),
     }[name].split()
+    if trace_controller and name == "libzlink-main.so":
+        cfiles.append("controller_trace.c")
+        constants.update(ctrl_events=0xf2f74, ctrl_globals=0xf1114, ctrl_selected=0xf1270)
+        for field in ("events", "globals", "selected"):
+            asm += getter("zq_controller_" + field, "ctrl_" + field)
+        # Preserve all call arguments, including stack arguments to iAP2.
+        # Each event means "called", never "succeeded". Only command 6 writes.
+        for site, old, original, bit in (
+            (0x59d94, "dbf778e8", "CarPlayControlClientConnect", 1),
+            (0x59e64, "dcf702ea", "CFArrayRemoveValueAtIndex", 2),
+            (0x5c458, "d9f784ee", "pack_wireless_CarPlayStartSession", 4),
+            (0x59bb8, "d9f7e2ea", "cp_link_success_cb", 8),
+            (0x5a238, "d8f784ea", "CarPlayControlClientStart", 16),
+            (0x4f2a2, "e6f7e8ee", "zlink_stop", 0),
+        ):
+            required.append(original)
+            hook = f"zq_observe_{site:x}"
+            resume = hook + "_resume"
+            absolute[resume] = site + 5
+            note = f"movs r0, #{bit}\n    bl zq_note_controller" if bit else "bl zq_trace_restart"
+            asm += f"""
+.global {hook}
+.thumb_func
+{hook}:
+    push {{r0-r3, r12, lr}}
+    {note}
+    pop {{r0-r3, r12, lr}}
+    bl {original}
+    b.w {resume}
+"""
+            patches.append((site, bytes.fromhex(old), hook))
+    if fast_wifi_info and name == "libzlink-main.so":
+        cfiles.append("wifi_ready.c")
+        required += ["north_control_request_wifi_send", "usleep"]
+        constants.update(wifi_ready=0xf2f70, wireless_return=0x38f6d)
+        asm += getter("zq_wifi_ready", "wifi_ready")
+        asm += getter("zq_wireless_return", "wireless_return")
+        # The stock loop stores its caller's LR at r7+20. Only the first
+        # request from wireless CarPlay can finish before the stock sleep.
+        # Other callers and later attempts still run the original sleep.
+        asm += """
+.global zq_wifi_wait
+.thumb_func
+zq_wifi_wait:
+    ldr r1, [r7, #12]
+    cmp r1, #20
+    bne 1f
+    bl zq_wireless_return
+    ldr r1, [r7, #20]
+    cmp r0, r1
+    bne 1f
+    ldr r0, [r7, #4]
+    bl zq_wifi_request
+    b.w wifi_check
+1:  bl north_control_request_wifi_send
+    b.w wifi_sleep
+.global zq_wifi_publish
+.thumb_func
+zq_wifi_publish:
+    ldr r0, [r7, #4]
+    bl zq_wifi_reply
+    movs r1, #0
+    ldr r0, [r7, #20]
+    b.w wifi_release
+"""
+        patches += [(0x37d74, bytes.fromhex("faf7aeee"), "zq_wifi_wait"),
+                    (0x4e658, bytes.fromhex("00217869"), "zq_wifi_publish")]
+        absolute.update(wifi_check=0x37d7f, wifi_sleep=0x37d79, wifi_release=0x4e65d)
     if diagnostics and name == "libzlink-main.so":
         required += "fopen fclose fwrite access remove AirPlayReceiverSessionForceKeyFrame".split()
     if view_areas and name == "z-tesla":
@@ -663,7 +731,7 @@ zq_area_event:
 
 
 def patch_native(name, original, directory, diagnostics=False, keep_video_focus=False, view_areas=False, frame_timing=False,
-                 prewarm_carplay=False, fast_touch=False):
+                 prewarm_carplay=False, fast_touch=False, fast_wifi_info=False, trace_controller=False):
     if name not in STOCK_HASHES or hashlib.sha256(original).hexdigest() != STOCK_HASHES[name]:
         raise ValueError(f"{name}: stock SHA-256 mismatch; refusing patch")
     if name == TOUCH_LIB and not fast_touch:
@@ -675,9 +743,17 @@ def patch_native(name, original, directory, diagnostics=False, keep_video_focus=
         raise ValueError("frame timing requires diagnostics")
     if prewarm_carplay and not view_areas:
         raise ValueError("CarPlay prewarm requires the paired player")
+    if trace_controller and not (fast_wifi_info and diagnostics):
+        raise ValueError("controller trace requires Wi-Fi readiness and diagnostics")
     base, code, patches, symbols = payload(elf, name, directory, diagnostics, keep_video_focus, view_areas,
-                                          frame_timing, prewarm_carplay, fast_touch)
+                                          frame_timing, prewarm_carplay, fast_touch, fast_wifi_info, trace_controller)
     result = bytearray(original)
+    if fast_wifi_info and name == "libzlink-main.so":
+        rw = [i for i,p in enumerate(elf.ph) if p[0] == 1 and p[6] == 6 and p[2]+p[5] == 0xf2f70]
+        extra = 8 if trace_controller else 4
+        if len(rw) != 1 or base < 0xf2f70 + extra or original[0x38f68:0x38f6c] != bytes.fromhex("fef7fdfe"):
+            raise ValueError("unexpected wireless CarPlay call site or state layout")
+        struct.pack_into("<I", result, elf.e[5]+rw[0]*32+20, elf.ph[rw[0]][5]+extra)
     if view_areas and name == "libAirPlay.so":
         # One zero-initialized capability word per receiver process, after
         # stock BSS. Extend only the pinned non-executable writable segment.
@@ -740,6 +816,10 @@ def patch_native(name, original, directory, diagnostics=False, keep_video_focus=
         report["boot_fps"] = {"old": 30, "new": 60, "addresses": list(map(hex, sites))}
         if prewarm_carplay:
             report["prewarm_carplay"] = True
+    if fast_wifi_info and name == "libzlink-main.so":
+        report.update(fast_wifi_info=True, deployment_validated=False)
+        if trace_controller:
+            report["trace_controller"] = True
     if name == TOUCH_LIB or (fast_touch and name == "libzlink-main.so"):
         report.update(fast_touch=True, deployment_validated=False)
     if diagnostics and name != TOUCH_LIB:
@@ -762,6 +842,8 @@ def main():
     p.add_argument("--diagnostics", action="store_true")
     p.add_argument("--frame-timing", action="store_true")
     p.add_argument("--prewarm-carplay", action="store_true")
+    p.add_argument("--trace-controller", action="store_true")
+    p.add_argument("--fast-wifi-info", action="store_true")
     p.add_argument("--fast-touch", action="store_true", help="test the optional loopback input transport")
     p.add_argument("--keep-video-focus", action="store_true")
     p.add_argument("--view-areas", action="store_true",
@@ -773,7 +855,8 @@ def main():
         data, report = patch_native(name, (args.input_dir / name).read_bytes(),
                                     args.out_dir / (name + ".build"), args.diagnostics,
                                     args.keep_video_focus, args.view_areas, args.frame_timing,
-                                    args.prewarm_carplay, fast_touch=args.fast_touch)
+                                    args.prewarm_carplay, fast_touch=args.fast_touch,
+                                    fast_wifi_info=args.fast_wifi_info, trace_controller=args.trace_controller)
         (args.out_dir / name).write_bytes(data)
         reports.append(report)
     print(json.dumps(reports, indent=2))

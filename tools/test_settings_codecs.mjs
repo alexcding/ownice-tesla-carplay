@@ -170,7 +170,7 @@ async function recoveryPage(vmode, store = {}, player = source, sizeReport) {
     AbortSignal, fetch: async url => ({ok: url === "/zq-video-size.txt" && !!sizeReport, text: async () => sizeReport}),
     location: {href: "https://box/player.html"}, navigator: {maxTouchPoints: 0},
     performance: {now: () => now}, document: {body: null, addEventListener() {}},
-    localStorage: {getItem: key => key === "zq.session" ? store.session ?? null : JSON.stringify({vmode}),
+    localStorage: {getItem: key => key === "zq.session" ? store.session ?? null : JSON.stringify({vmode,...store.settings}),
       setItem: (key, value) => { if (key === "zq.session") store.session = value; }},
     sessionStorage: {getItem: key => store[key] ?? null, setItem: (key, value) => { store[key] = value; },
       removeItem: key => { delete store[key]; }},
@@ -202,7 +202,75 @@ import sys
 from player_patches import apply, VIEW_SETTINGS_PATCHES
 print(apply(sys.stdin.read(), VIEW_SETTINGS_PATCHES))
 `], {cwd:new URL(".", import.meta.url), input:source, encoding:"utf8"});
-  const page = await recoveryPage(2, {}, paired);
+  // A display file can survive a projection switch on the same boot.
+  // Exercise both HTTP orderings and a matching, stale local cache.
+  const report1078 = "00000780 00000436 0000003c\n";
+  for (const early of [false,true]) {
+    for (const phone of [5,7]) {
+      const p = await recoveryPage(2, {session:JSON.stringify({w:1920,h:1078})}, paired, report1078);
+      if (early) await new Promise(resolve=>setImmediate(resolve));
+      p.session(4);
+      p.updateInfo(1920,1078);
+      p.session(6);
+      p.session(4,phone);
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.deepEqual(plain(p.window.__zq.initSize(1280,720)),phone===5 ? {w:1920,h:1080} : {w:1280,h:720});
+    }
+  }
+  for (const phone of [null,7]) {
+    const p = await recoveryPage(2, {session:JSON.stringify({w:1920,h:1078})}, paired, report1078);
+    await new Promise(resolve=>setImmediate(resolve));
+    if (phone) p.session(4,phone);
+    assert.deepEqual(plain(p.window.__zq.initSize(1280,720)),phone ? {w:1280,h:720} : {w:1920,h:1080});
+  }
+  for (const [res,w,h] of [["auto",1920,1080],["medium",2304,1296],["high",2560,1440]]) {
+    const p = await recoveryPage(2,{settings:{res}},paired);
+    p.session(4);
+    assert.deepEqual(plain(p.window.__zq.initSize(1184,920)),{w,h});
+    p.tick(5000);
+    assert.deepEqual(p.resizes,[{w,h:h-2}]);
+    assert.equal(p.window.__zq.viewProfile(w,h-2).key,res);
+    assert.equal(p.window.__zq.viewProfile(w,h-4),undefined);
+    // END clears display reports. With no subsequent UPDATE_INFO, the
+    // second restart must still change the last requested stream size.
+    p.session(6);
+    p.tick(13000);
+    p.session(4);
+    p.tick(8000);
+    assert.deepEqual(p.resizes,[{w,h:h-2},{w,h}]);
+    p.tick(20000);
+    assert.equal(p.resizes.length,2);
+    const switched = await recoveryPage(2,{settings:{res}},paired);
+    switched.session(4);
+    switched.window.__zq.initSize(1184,920);
+    switched.tick(5000);
+    switched.session(6);
+    switched.session(4,7);
+    switched.session(6,7);
+    switched.tick(13000);
+    switched.session(4);
+    switched.tick(8000);
+    assert.deepEqual(switched.resizes,[{w,h:h-2},{w,h:h-2}]);
+  }
+  for (const res of ["auto","hd","540","720","900","1080","1440","views720","viewsside","views"]) {
+    const p = await recoveryPage(2,{settings:{res,resolutionChosen:true,vmode:1,fps:30}},paired);
+    const z = p.window.__zq;
+    p.session(4);
+    p.updateInfo(1280,720);
+    assert.equal(z.mode,2);
+    assert.equal(z.fps,60);
+    assert.deepEqual(plain(z.initSize(1184,920)),{w:1920,h:1080});
+    p.updateInfo(1920,1080);
+    p.paint();
+    assert.equal(z.viewProfile(1280,720),undefined);
+    for (const [w,h,index] of [[1184,920,2],[773,601,2],[848,782,1],[1920,1080,0],[1184,920,2]]) {
+      assert.equal(z.viewProfile(1920,1080).area(w,h),index);
+      z.resizeLayout({w,h},()=>true,()=>assert.fail("paired resize sent INIT"));
+      p.tick(1400);
+    }
+  }
+  const fastPage = (store = {},report) => recoveryPage(2,store,paired,report);
+  const page = await fastPage();
   page.session(4);
   const open = p => plain(p.window.__zq.initSize(WIN.w, WIN.h));
   for (const [report,saved,expected] of [
@@ -213,14 +281,14 @@ print(apply(sys.stdin.read(), VIEW_SETTINGS_PATCHES))
     ["00000780 00000436",1080,1080],
   ]) {
     const cached = {session:JSON.stringify({w:1920,h:saved})};
-    const other = await recoveryPage(2,cached,paired,report);
+    const other = await fastPage(cached,report);
     await new Promise(resolve => setImmediate(resolve));
     other.session(4);
     assert.deepEqual(open(other),{w:1920,h:expected});
     other.tick(5000);
     assert.deepEqual(other.resizes,[{w:1920,h:expected===1078?1080:1078}]);
   }
-  const live = await recoveryPage(2,{},paired,"00000780 00000436 0000003c\n");
+  const live = await fastPage({},"00000780 00000436 0000003c\n");
   live.session(4);
   live.updateInfo(1920,1080);
   await new Promise(resolve => setImmediate(resolve));
@@ -234,30 +302,30 @@ print(apply(sys.stdin.read(), VIEW_SETTINGS_PATCHES))
   const leave = () => page.listeners.pagehide?.forEach(fn=>fn());
   leave();
   const recent = {...page.store};
-  const slow = await recoveryPage(2, {...recent}, paired);
+  const slow = await fastPage({...recent});
   assert.deepEqual(open(slow), {w:1920,h:1078});
   slow.session(4);
   assert.deepEqual(open(slow), {w:1920,h:1078});
   for (const state of [0,3,6,8]) {
-    const cold = await recoveryPage(2, {...recent}, paired);
+    const cold = await fastPage({...recent});
     cold.session(state);
     assert.deepEqual(open(cold), {w:1920,h:1080});
   }
-  const stale = await recoveryPage(2, {...recent,"zq.live1078":"1"}, paired);
+  const stale = await fastPage({...recent,"zq.live1078":"1"});
   assert.deepEqual(open(stale), {w:1920,h:1080});
-  const newer = await recoveryPage(2, {...recent}, paired);
+  const newer = await fastPage({...recent});
   newer.updateInfo(1920,1080);
   assert.deepEqual(open(newer), {w:1920,h:1080});
-  const known = await recoveryPage(2, {}, paired);
+  const known = await fastPage({});
   known.updateInfo(1920,1078);
   assert.deepEqual(open(known), {w:1920,h:1078});
-  const reload = await recoveryPage(2, page.store, paired);
+  const reload = await fastPage(page.store);
   reload.session(4);
   assert.deepEqual(open(reload), {w:1920,h:1078});
   reload.tick(5000);
   assert.deepEqual(reload.resizes, [{w:1920,h:1080}]);
   page.updateInfo(1920,1076);
-  const unsupported = await recoveryPage(2, page.store, paired);
+  const unsupported = await fastPage(page.store);
   unsupported.session(4);
   assert.deepEqual(open(unsupported), {w:1920,h:1080});
 }

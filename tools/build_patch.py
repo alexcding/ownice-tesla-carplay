@@ -256,6 +256,26 @@ def patch_index(html):
     return html
 
 
+def bt_reconnect_gate(original):
+    """Match the 2.9.11 AU handler and its two calls before generating the RAM-copy gate."""
+    stock = "afb2db0ddf26578ae394d7fab6ce7a012c2975b29d3234d90eae03ec3d59caf6"
+    patched = "e26b46f411ce488be2596dd119d8c213f858cf86cfff870ff6bdaf83daef6655"
+    if hashlib.sha256(original).hexdigest() != stock:
+        raise ValueError("unexpected gocsdk base")
+    site = 0x17714
+    expected = bytes.fromhex("0520f8f7f5fbf8f7d1fc")
+    if original[site:site + len(expected)] != expected or original.count(expected) != 1:
+        raise ValueError("unexpected Bluetooth auto-connect handler")
+    trial = original[:site] + bytes([1]) + original[site + 1:]
+    if hashlib.sha256(trial).hexdigest() != patched:
+        raise ValueError("unexpected Bluetooth trial hash")
+    gate = (ROOT / "tools/bt_reconnect.sh").read_text()
+    return player_patches.apply(gate, [
+        ("stock Bluetooth binary", "@STOCK@", stock, 1),
+        ("trial Bluetooth binary", "@PATCHED@", patched, 1),
+    ])
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--firmware", help="local copy of the official update zip")
@@ -290,15 +310,21 @@ def main():
     ap.add_argument("--native-video-diag", action="store_true",
                     help="with --native-hevc, expose temporary native video checkpoints and in-band converter reports")
     ap.add_argument("--native-view-areas", action="store_true",
-                    help="experimental CarPlay 1920x1080 and 1168x1080 in-session layouts with a 60 fps boot target")
+                    help="CarPlay fast view switching at 1080p, 1296p or 1440p and a 60 fps boot target")
     ap.add_argument("--trace-startup", action="store_true",
-                    help="sample boot stages for 30 seconds, without phone or network identifiers")
+                    help="sample boot and the first four clean receiver restarts without device identifiers")
     ap.add_argument("--trace-cpu", action="store_true",
                     help="temporary BOX_1189B CPU and Wi-Fi counters, 360 samples per boot")
     ap.add_argument("--frame-timing", action="store_true",
                     help="append the ScreenStream callback timestamp to each HEVC picture for diagnostics")
     ap.add_argument("--fast-carplay", action="store_true",
                     help="BOX_1189B trial: overlap Bluetooth and receiver startup with browser services")
+    ap.add_argument("--trace-controller", action="store_true",
+                    help="diagnostic: report wireless controller state on receiver restart")
+    ap.add_argument("--fast-wifi-info", action="store_true",
+                    help="trial: resume wireless CarPlay when the first Wi-Fi settings reply arrives")
+    ap.add_argument("--fast-bt-reconnect", action="store_true",
+                    help="BOX_1189B trial: start Bluetooth auto-connect after one second using a RAM copy")
     ap.add_argument("--prewarm-carplay", action="store_true",
                     help="trial: request wireless HEVC video at session start even before a browser connects")
     ap.add_argument("--fast-touch", action="store_true",
@@ -315,13 +341,17 @@ def main():
         args.arm_poly1305 = args.native_view_areas
     if args.arm_poly1305 and not args.native_view_areas:
         ap.error("--arm-poly1305 requires --native-view-areas")
+    if args.trace_controller and not (args.fast_wifi_info and args.native_video_diag):
+        ap.error("--trace-controller requires --fast-wifi-info and --native-video-diag")
     if args.frame_timing and not args.native_video_diag:
         ap.error("--frame-timing requires --native-video-diag")
+    if args.fast_bt_reconnect and not args.fast_carplay:
+        ap.error("--fast-bt-reconnect requires --fast-carplay")
     if args.prewarm_carplay and not args.native_view_areas:
         ap.error("--prewarm-carplay requires --native-view-areas")
     if args.fast_touch and (not args.native_hevc or args.native_only):
         ap.error("--fast-touch requires a complete --native-hevc build")
-    if (args.trace_startup or args.fast_carplay or args.trace_cpu) and (not args.native_hevc or args.native_only):
+    if (args.trace_startup or args.fast_carplay or args.trace_cpu or args.fast_wifi_info) and (not args.native_hevc or args.native_only):
         ap.error("CarPlay startup experiments require a complete HEVC build")
     boot_test = args.wifi_fast_boot or args.wifi_boot_ht40
     if boot_test and (not args.native_hevc or args.native_only or args.wifi_bw40_test
@@ -375,6 +405,7 @@ def main():
             ])
             if args.native_view_areas:
                 files[dest] = player_patches.apply(files[dest], player_patches.VIEW_SETTINGS_PATCHES)
+    player_patches.version_scripts(files, WEB)
     scripts = {}  # boot scripts, installed executable
     # Omitting the AP scripts leaves earlier width workarounds installed.
     # A complete HEVC build restores stock unless Wi-Fi was explicitly selected.
@@ -422,18 +453,30 @@ def main():
             # package also disables the early path in a leftover gocsdk.sh.
             bt = "etc/gocsdk.sh"
             gate = (ROOT / "tools/bt_start.sh").read_text()
+            if args.fast_bt_reconnect:
+                gate += bt_reconnect_gate(base.read("usr/bin/gocsdk"))
             entries[bt] = (player_patches.apply(base.read(bt).decode(), [
                 ("wait for the serial controller", "sleep 2\n", gate, 1),
             ]), 0o755)
             anchor = "\nzq_wait_receiver\nzq_fast_restart=1"
             launcher_patches.append(("overlap receiver and browser startup", anchor,
                 "\n" + (ROOT / "tools/receiver_ready.sh").read_text() + "zq_fast_restart=1", 1))
+            if args.fast_bt_reconnect:
+                marker = "# zq-early-bt-v1"
+                launcher_patches.append(("pair Bluetooth retry with the launcher", marker,
+                                         marker + "\n# zq-bt-reconnect-v1", 1))
         elif args.trace_startup:
             entries["etc/gocsdk.sh"] = (base.read("etc/gocsdk.sh"), 0o755)
         if args.trace_startup:
             trace = (ROOT / "tools/trace_startup.sh").read_text()
             anchor = "/usr/bin/mdnsd -debug&\n"
             launcher_patches.append(("observe connection stages", anchor, anchor + trace, 1))
+            reconnect = (ROOT / "tools/trace_reconnect.sh").read_text()
+            launcher_patches.append(("define the bounded restart observer", "clean_logged=0\n",
+                                     reconnect + "\nclean_logged=0\n", 1))
+            anchor = "        if [ \"$delay\" -eq 0 ]; then continue; fi"
+            launcher_patches.append(("trace clean receiver exits", anchor,
+                                     "        zq_trace_reconnect\n" + anchor, 1))
         if args.trace_cpu:
             trace = (ROOT / "tools/trace_cpu.sh").read_text()
             anchor = "/usr/bin/mdnsd -debug&\n"
@@ -458,7 +501,8 @@ def main():
                         diagnostics=args.native_video_diag,
                         keep_video_focus=args.hevc_keep_video_focus, view_areas=args.native_view_areas,
                         frame_timing=args.frame_timing, prewarm_carplay=args.prewarm_carplay,
-                        fast_touch=args.fast_touch)
+                        fast_touch=args.fast_touch, fast_wifi_info=args.fast_wifi_info,
+                        trace_controller=args.trace_controller)
                     if name == 'z-tesla':
                         content, crypto_report = build_crypto_neon.patch_binary(content, *crypto_payload)
                         if args.arm_poly1305:

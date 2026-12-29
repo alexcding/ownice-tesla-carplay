@@ -63,6 +63,34 @@ zq_wait_receiver() { echo fallback; }
         self.assertEqual(subprocess.check_output(["awk", code], input=sample, text=True),
                          "ctrl=1 page=1 video=0 ap4=1 ll6=1")
 
+    def test_reconnect_observer(self):
+        source = (HERE / "trace_reconnect.sh").read_text()
+        with TemporaryDirectory() as d:
+            report = Path(d) / "trace"
+            sockets = Path(d) / "sockets"
+            sockets.write_text("a 00000000:C6C8 00000000:0000 0A\n"
+                               "a 0100007F:C6C8 0100007F:FACE 01\n"
+                               "a 03030303:138A 0A030303:BEAD 01\n"
+                               "a 03030303:0003 0A030303:8888 01\n"
+                               "a 00000000:0003 000080FE000000000000000000000000:DEAD 01\n"
+                               "a 00000000:0004 000080FE000000000000000000000000:BEEF 02\n")
+            source = source.replace("/usr/z-loader/zjinnova/web/zq-reconnect.txt", str(report))
+            source = source.replace("/proc/net/tcp /proc/net/tcp6",str(sockets))
+            source = source.replace("/proc/uptime", str(Path(d) / "clock"))
+            (Path(d) / "clock").write_text("5.25 0\n")
+            stub = """delay=0
+pidof() { return 0; }
+hostapd_cli() { echo 'flags=[ASSOC]'; echo 'flags=[ASSOC]'; }
+usleep() { [ "$count" -lt 2 ]; }
+"""
+            subprocess.run(["sh","-c",stub + source +
+                            "\nfor n in 1 2 3 4 5; do zq_trace_reconnect; wait; done"],check=True)
+            expected = ["receiver restarts"]
+            for i in range(1,5):
+                expected.extend([f"5.25 exit={i} delay=0",
+                    f"5.25 trial={i} link=1 sta=2 listen=1 local=1 ap4=1 ll6=1 syn6=1"])
+            self.assertEqual(report.read_text().splitlines(),expected)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CarPlay connection check</title>
+<style>
+  body{margin:0;background:#0c1220;color:#eef4ff;font:16px/1.5 system-ui,sans-serif}
+  main{width:320px;margin:7vh 24px}
+  h1{font-size:24px;letter-spacing:-.5px;margin-bottom:6px}
+  p{color:#a8bad4;margin:0 0 24px}
+  ol{padding:0;list-style:none}
+  li{border-top:1px solid #283750;padding:12px 0;color:#b9c9df}
+  li:last-child{color:#6debc6;font-weight:600}
+  iframe{position:fixed;left:370px;top:6vh;border:none;background:#151f31;border-radius:16px;transform-origin:0 0}
+</style>
+<main>
+  <h1>CarPlay connection check</h1>
+  <p>Local simulation · Synthetic HEVC<br>Wi-Fi and phone responses are simulated.</p>
+  <ol id="steps" aria-live="polite"></ol>
+</main>
+<script>
+  function fitPreview(){
+    const frame=document.querySelector("iframe");
+    frame.style.transform="scale("+Math.min(1,(innerWidth-390)/frame.width,innerHeight*.88/frame.height)+")";
+  }
+  addEventListener("load",fitPreview);
+  addEventListener("resize",fitPreview);
+</script>

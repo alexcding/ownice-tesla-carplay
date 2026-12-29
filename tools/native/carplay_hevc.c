@@ -1,4 +1,5 @@
 /* Codec advertisement only. Existing authentication/session checks run first. */
+#include "view_display.h"
 extern void *CFDictionaryCreateMutable(void *, long, const void *, const void *);
 extern void CFDictionarySetValue(void *, const void *, const void *);
 extern void *CFDictionaryGetValue(const void *, const void *);
@@ -42,10 +43,14 @@ void zq_setup(void *response) {
         if (features && hevc) {
             CFArrayAppendValue(features, hevc);
 #ifdef ZQ_VIEW_AREAS
-            /* SETUP negotiates the capability separately from the display
-             * geometry in /info. The phone can request these in either order. */
-            void *views = CFStringCreateWithCString(0, "viewAreas", 0x08000100);
-            if (views) { CFArrayAppendValue(features, views); CFRelease(views); }
+            /* SETUP and /info can arrive in either order. Area commands
+             * still require successful declaration in zq_declare_areas. */
+            void *paired = fopen(ZQ_PAIRED_DISPLAY, "r");
+            if (paired) {
+                fclose(paired);
+                void *views = CFStringCreateWithCString(0, "viewAreas", 0x08000100);
+                if (views) { CFArrayAppendValue(features, views); CFRelease(views); }
+            }
 #endif
             CFDictionarySetValue(response, key, features);
         }

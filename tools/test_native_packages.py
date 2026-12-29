@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Simulate native package install/upgrade/rollback in a temporary filesystem.
 
-No device queries or deployments. Requires packages already built by build_patch.py.
-Only native.list's selected stock files are read from the vendor archive.
+No device queries or deployments. TouchUpgradeTests needs only the stock archive.
+PackageTests also requires packages already built by build_patch.py.
 """
 import argparse
 import hashlib
@@ -20,6 +20,76 @@ FIRMWARE = None
 BUILD = Path("build")
 PACKAGE_VERSION = CUSTOM_VERSION
 TOUCH_PATH = "usr/z-loader/lib/libzlink.so"
+READER_PATH = "usr/z-loader/lib/libzlink-main.so"
+
+
+class TouchUpgradeTests(unittest.TestCase):
+    """Exercise the source installer with scratch files, without building firmware."""
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="touch-upgrade-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "root"
+        self.meta = self.root / "misc/zq-native"
+        self.scripts = Path(__file__).resolve().parent / "native"
+        self.web = self.root / "usr/z-loader/zjinnova/web"
+        self.web.mkdir(parents=True)
+        with zipfile.ZipFile(FIRMWARE) as stock:
+            self.stock = {TOUCH_PATH: stock.read(TOUCH_PATH), READER_PATH: b"stock reader"}
+        for path, data in self.stock.items():
+            dest = self.root / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+
+    def install(self, name, fast, *, missing_sender=False, success=True):
+        stage = self.root.parent / name
+        meta = stage / "misc/zq-native"
+        meta.mkdir(parents=True)
+        (meta / "restore.sh").write_bytes((self.scripts / "restore.sh").read_bytes())
+        files = {READER_PATH: b"fast reader" if fast else b"standard reader"}
+        if fast:
+            files[TOUCH_PATH] = b"fast sender"
+        (meta / "native.list").write_text("".join(
+            f"{hashlib.md5(self.stock[path]).hexdigest()} {path}\n" for path in files))
+        for path, data in files.items():
+            if missing_sender and path == TOUCH_PATH:
+                continue
+            (stage / path).parent.mkdir(parents=True, exist_ok=True)
+            (stage / path).write_bytes(data)
+        result = subprocess.run(["sh", str(self.scripts / "update.sh")], cwd=stage,
+                                env=dict(os.environ, ZQ_ROOT=str(self.root), ZQ_MISC=str(self.root / "misc")),
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0 if success else 1,
+                         result.stderr + (self.web / "zq-native.txt").read_text())
+
+    def test_fast_to_standard_and_back(self):
+        self.install("first", False)
+        self.install("fast", True)
+        self.assertEqual((self.root / TOUCH_PATH).read_bytes(), b"fast sender")
+        self.install("standard", False)
+        self.assertEqual((self.root / TOUCH_PATH).read_bytes(), self.stock[TOUCH_PATH])
+        self.assertEqual((self.root / READER_PATH).read_bytes(), b"standard reader")
+        self.assertIn(TOUCH_PATH, (self.meta / "stock/native.list").read_text())
+        self.install("fast-again", True)
+        self.assertEqual((self.root / TOUCH_PATH).read_bytes(), b"fast sender")
+        self.assertEqual((self.root / READER_PATH).read_bytes(), b"fast reader")
+
+    def test_refuse_unverified_downgrade_before_swapping(self):
+        self.install("fast", True)
+        manifest = (self.meta / "native.list").read_bytes()
+        backup = self.meta / "stock" / TOUCH_PATH
+        backup.write_bytes(b"damaged")
+        self.install("bad-backup", False, success=False)
+        backup.unlink()
+        self.install("no-backup", False, success=False)
+        self.assertEqual((self.root / TOUCH_PATH).read_bytes(), b"fast sender")
+        self.assertEqual((self.root / READER_PATH).read_bytes(), b"fast reader")
+        self.assertEqual((self.meta / "native.list").read_bytes(), manifest)
+
+    def test_incomplete_fast_install_fails_before_swapping(self):
+        self.install("incomplete", True, missing_sender=True, success=False)
+        for path, data in self.stock.items():
+            self.assertEqual((self.root / path).read_bytes(), data)
+        self.assertFalse((self.meta / "active").exists())
 
 
 class PackageTests(unittest.TestCase):
@@ -41,6 +111,8 @@ class PackageTests(unittest.TestCase):
             dest = self.root / path
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(self.base.read(path))
+        # Reader-only updates also verify the sender installed on the box.
+        (self.root / TOUCH_PATH).write_bytes(self.base.read(TOUCH_PATH))
         (self.root / "usr/z-loader/zjinnova/web").mkdir(parents=True)
 
     def install(self, package, name="install", success=True):
@@ -373,7 +445,7 @@ class PackageTests(unittest.TestCase):
         loop = script.replace(start, "\n").replace(
             "ZQ=/misc/zq-native", 'ZQ="$ZQ_MISC/zq-native"').replace(
             "/proc/net/tcp", "tcp").replace("/proc/uptime", "uptime").replace(
-            "status=/usr/", 'status="$ZQ_ROOT"/usr/')
+            "/usr/z-loader/zjinnova/web/", '"$ZQ_ROOT"/usr/z-loader/zjinnova/web/')
         loop = loop.replace('    "$EXE_PATH/bin/z-link"', '    advance\n    "$EXE_PATH/bin/z-link"')
         receiver = self.root / "bin/z-link"
         receiver.parent.mkdir(exist_ok=True)

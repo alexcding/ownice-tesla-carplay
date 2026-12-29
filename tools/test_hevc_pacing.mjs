@@ -4,7 +4,7 @@ import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
 const source = readFileSync(new URL("../player/worker.js", import.meta.url), "utf8");
-function run(input, {reset, queued=false, smooth=false, hevc=true, resetId="ResetRenderer", dragAt=[], generation=0}={}) {
+function run(input, {reset, queued=false, smooth=false, hevc=true, resetId="ResetRenderer", dragAt=[], early=false, generation=0}={}) {
   const timers = new Map(), drawn = [], closed = [], notes = [];
   let time = 0, sequence = 0, listener;
   const context = vm.createContext({
@@ -24,7 +24,7 @@ function run(input, {reset, queued=false, smooth=false, hevc=true, resetId="Rese
   }
   for (const [i,t] of input.entries()) {
     advance(t);
-    if (dragAt.includes(i)) listener({data:{id:"Drag",generation}});
+    if (dragAt.includes(i)) listener({data:{id:"Drag",generation,early}});
     context.frame = {timestamp:i,close:()=>closed.push(i)};
     vm.runInContext("arrivals.set(frame.timestamp,performance.now()); onDecoded(frame)",context);
     if (reset===i) {
@@ -93,6 +93,11 @@ assert.deepEqual(direct.slice(5),normal.slice(5));
 assert.deepEqual(run(dragInput,{dragAt:[0],generation:1}).drawn,normal);
 assert.deepEqual(run(dragInput,{dragAt:[0],reset:0}).drawn,run(dragInput,{reset:0}).drawn);
 assert.deepEqual(run(series,{dragAt:[0,5,10]}).drawn,run(series).drawn);
+const short = [0,1,2,19,125,126,127,144];
+const swipe = run(short,{dragAt:[0], early:true}).drawn;
+assert.equal(swipe[3][1],38);
+assert.deepEqual(swipe.slice(4),run(short).drawn.slice(4));
+assert.ok(swipe[7][1]>run(short,{dragAt:[0]}).drawn[7][1]);
 assert.equal(run([0,1,2,3,4,5,6,7,8],{hevc:false,smooth:true}).drawn.length,9);
 for (const resetId of ["ResetRenderer", "ClearBuffer"]) {
   assert.deepEqual(run([0,1,2,3],{reset:2,resetId}).drawn,[[0,0],[3,3]]);

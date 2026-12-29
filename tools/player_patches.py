@@ -4,6 +4,7 @@ Shared by tools/dev_player.py (live proxy) and the firmware build. Each entry is
 (description, original, replacement, expected count or None for "at least one").
 """
 
+import hashlib
 import sys
 from pathlib import Path
 
@@ -89,7 +90,7 @@ BUNDLE_PATCHES = [
     # size so opening the player does not restart the phone session; a real
     # resize or the no-video recovery asks for a different size on purpose.
     ("INIT size from __zq.initSize",
-     "ae%16!=0&&(ae=ae-ae%16+16);", "ae%16!=0&&(ae=ae-ae%16+16);({w:ae,h:at}=__zq.initSize(ae,at));", 1),
+     "ae%16!=0&&(ae=ae-ae%16+16);", "ae%16!=0&&(ae=ae-ae%16+16);({w:ae,h:at}=__zq.initSize(ae,at,Fn,yt));", 1),
     ("picture scale factor (stock 0.8)", "Ue=.8", "Ue=__zq.scale", 8),
     ("max stream height (stock 720)", "at>720){var Wf=720*ae/at,$f=720",
      "at>__zq.maxh){var Wf=__zq.maxh*ae/at,$f=__zq.maxh", 1),
@@ -197,18 +198,8 @@ BUNDLE_PATCHES = [
 
 
 VIEW_SETTINGS_PATCHES = [
-    ("enable synchronized canvas cropping on the paired receiver",
-     'window.__zq = {', 'window.__zq = {pairedViews:true,', 1),
-    ("load adapter DPI controls only with the paired native receiver",
-     'function buildUI() {\n    const dpiPanel = null;',
-     (Path(__file__).resolve().parents[1] / "player/display-dpi.js").read_text() +
-     '\n  function buildUI() {\n    const dpiPanel = displayDpiPanel();', 1),
-    ("use the two-area display for wireless CarPlay",
-     'const win = {w, h};',
-     'if(hevc){w=1920;h=1080;}const win = {w,h};', 1),
-    ("migrate only streams outside the two supported canvas heights on first open",
-     'hevc && !lastWindow && differentLayout(held, win)',
-     'hevc && !lastWindow && !same(held, win) && !(held?.w === 1920 && held.h === 1078)', 1),
+    ("enable automatic CarPlay view switching",
+     'const PAIRED_RECEIVER = false;', 'const PAIRED_RECEIVER = true;', 1),
     ("report view command status in the overlay",
      'NATIVE_HEVC ? nativeReport : "", "Session "',
      'NATIVE_HEVC ? nativeReport : "", z.areaStatus, "Session "', 1),
@@ -220,12 +211,11 @@ def view_area_patches():
     return [
         ("wake a silent paired display even before the first UPDATE_INFO",
          'Xn(!0);return true})',
-         'if(!zqFit&&!n.receivedVideo&&n.retries===0&&__zq.lastInit?.w===1920)'
-         'zqAreas.wake(Fn,yt);Xn(!0);return true})', 1),
+         'if(__zq.pairedViews&&!zqFit&&!n.receivedVideo&&n.retries===0&&__zq.lastInit)'
+         'zqAreas.wake(Fn,yt,__zq.lastInit);Xn(!0);return true})', 1),
         ("connect the layout controller to this player instance", 'let zqFit=null;',
-         'let zqFit=null;__zq.sendDpi=dpi=>{if(![100,120,140,160].includes(dpi)||e?.readyState!==lt.OPEN)'
-         'throw Error("DPI unavailable");He({message_id:me.REQUEST_VIDEO_FOCUS,video_focus_request:0x5b000000|(dpi<<8)})};' + controller +
-         'const zqAreas=createViewAreas({'
+         'let zqFit=null,zqAttach=null;' + controller +
+         'const zqAreas=createViewAreas({viewProfile:__zq.viewProfile,'
          'ready:()=>!f&&e?.readyState===lt.OPEN&&g.value===Se.STARTED&&'
          # A pending layout may wake a silent receiver. Only attach() after
          # a supported UPDATE_INFO allows the controller to call zqFit.
@@ -236,19 +226,29 @@ def view_area_patches():
          'report:text=>{__zq.areaStatus=text},refresh:(focus=true)=>{const {w,h}=zqFit();'
          '__zq.streamFrame(w,h);A.postMessage({id:"UpdateFrame",w,h});if(focus)Xn(!0)}});', 1),
         ("clear pending switches when the old screen is gone",
-         '||_===Se.VIDEO_LOST)zqFit=null;', '||_===Se.VIDEO_LOST){zqFit=null;zqAreas.reset()}', 1),
+         '||_===Se.VIDEO_LOST)zqFit=null;', '||_===Se.VIDEO_LOST){zqFit=zqAttach=null;zqAreas.reset()}', 1),
+        # The 500 ms fallback can yield UPDATE_INFO before the phone type arrives.
+        # Recheck that same geometry once STARTED identifies CarPlay.
+        ("attach early display info once the phone type is known",
+         'R.session_state===Se.STARTED?(et.value=R.phone_type,gs=R.phone_type,',
+         'R.session_state===Se.STARTED?(et.value=R.phone_type,gs=R.phone_type,'
+         'zqFit&&zqAttach?.(),', 1),
         ("select the visible frame and use it for both canvas fit and input",
          'const fit=()=>{' + _FIT,
-         'if(gs===ft.CARPLAY_WIRELESS&&__zq.mode===2)zqAreas.attach(R.width,R.height,Fn,yt);'
-         'else zqAreas.reset();const fit=()=>{'
+         # An iPhone can retain the side area across browser reloads.
+         # Never issue a switch on the old stream while changing resolution.
+         'zqAttach=()=>{if(gs===ft.CARPLAY_WIRELESS&&__zq.mode===2&&'
+         '__zq.lastInit?.w===R.width&&__zq.lastInit.h===R.height)'
+         'zqAreas.attach(R.width,R.height,Fn,yt);'
+         'else zqAreas.reset()};zqAttach();const fit=()=>{'
          'const Q=gs===ft.CARPLAY_WIRELESS?zqAreas.width(R.width):'
          'et.value===ft.IP_WIRELESS?R.width:R.content_width,'
-         'ae=gs===ft.CARPLAY_WIRELESS||et.value===ft.IP_WIRELESS?R.height:R.content_height;'
+         'ae=gs===ft.CARPLAY_WIRELESS?zqAreas.height(R.height):et.value===ft.IP_WIRELESS?R.height:R.content_height;'
          'Fn/Q<yt/ae?(s.value=Q,o.value=0):(s.value=0,o.value=ae);', 1),
-        ("switch areas on resize without sending INIT",
-         '__zq.resizeLayout(size,()=>!f&&e?.readyState===lt.OPEN&&g.value===Se.STARTED&&'
-         'gs===ft.CARPLAY_WIRELESS&&n?.zqPainted,rf);',
-         'if(gs===ft.CARPLAY_WIRELESS)zqAreas.schedule(size.w,size.h);', 1),
+        ("switch CarPlay areas without another INIT",
+         '__zq.resizeLayout(size,',
+         'if(__zq.pairedViews&&gs===ft.CARPLAY_WIRELESS)zqAreas.schedule(size.w,size.h);'
+         'else __zq.resizeLayout(size,', 1),
     ]
 
 
@@ -266,6 +266,22 @@ def apply(text, patches, strict=True):
     return text
 
 
+def version_scripts(files, web=""):
+    """Refresh cached JS after an update, including the worker loaded by the bundle."""
+    def digest(path):
+        return hashlib.sha256(files[web + path].encode()).hexdigest()[:12]
+
+    bundle = "/assets/index.0917c25d.js"
+    files[web + bundle] = apply(files[web + bundle], [
+        ("version video worker", "./worker.js?smooth=", f"./worker.js?v={digest('/worker.js')}&smooth=", 1),
+    ])
+    html = web + "/player.html"
+    files[html] = apply(files[html], [
+        (f"version {path}", f'src="{path}"', f'src="{path}?v={digest(path)}"', 1)
+        for path in (SETTINGS_SCRIPT, bundle)
+    ])
+
+
 def preview_files(stock):
     """Read only browser assets and apply the paired player patches in memory."""
     root = Path(__file__).resolve().parents[1] / "player"
@@ -274,7 +290,7 @@ def preview_files(stock):
     def web(path):
         return stock.read("usr/z-loader/zjinnova/web" + path).decode()
 
-    return {
+    files = {
         "/player.html": apply(web("/player.html"), PLAYER_HTML_PATCHES),
         bundle: apply(web(bundle), BUNDLE_PATCHES + HEVC_BUNDLE_PATCHES + view_area_patches()),
         "/worker.js": (root / "worker.js").read_text(),
@@ -282,3 +298,5 @@ def preview_files(stock):
             ("native", "const NATIVE_HEVC = false;", "const NATIVE_HEVC = true;", 1),
         ] + VIEW_SETTINGS_PATCHES),
     }
+    version_scripts(files)
+    return files

@@ -40,7 +40,7 @@ adapter's own web page, no terminal needed.
 | | Stock 2.9.11 | This project |
 |---|---|---|
 | **Video path** | Adapter decodes the phone's H.264 and **re-encodes every frame to JPEG** on its small ARM CPU | **Passthrough**: the phone's own H.264 or **HEVC** goes straight to the browser's hardware decoder (WebCodecs) |
-| **Resolution** | Requests 80% of the window, capped at **720p**, then upscales | **Full window size** (Auto, up to 1200 tall), Auto HD up to 1800 tall, or fixed 540p–1440p |
+| **Resolution** | Requests 80% of the window, capped at **720p**, then upscales | **Native 1080p** by default, plus Medium 1296p and High 1440p. All three resize automatically. |
 | **Frame rate** | 30 fps requested | **60 fps**: about 60 fps with about 1 ms decode at HiDPI 1080p in an AMD Tesla Model Y (owner report); 50–61 fps measured while moving in Mac Chrome |
 | **Codec** | JPEG only in practice | **HEVC** on the full oc28 build. The published oc15 offers codec selection. |
 | **Frame handling** | Every frame passes through the page's main thread | Video socket and decoding live in a **Web Worker**; frames never touch the main thread |
@@ -63,9 +63,9 @@ adapter's own web page, no terminal needed.
   advertise HEVC to the iPhone, convert its stream for the browser (VPS/SPS/PPS before
   every keyframe), and pass it through. Verified in Mac Chrome and in the Tesla browser:
   `hvc1.1.6.L123.B0` at 1392×1080, 1–5 ms decode, no gaps or resyncs.
-- **Real resolution.** Auto requests the browser window's size at 1× (capped at 1200 tall),
-  instead of 80% of a 720p cap. Auto HD and fixed 540p–1440p are available. Keep within
-  about 3.7 MP for 50+ fps.
+- **Automatic resizing.** The paired player keeps the selected stream size
+  as the iPhone lays out the interface for the visible area. Other builds retain
+  Auto at 1×, Auto HD and manual sizes.
 - **60 fps** requested instead of 30. In an AMD Tesla Model Y the owner sees about 60 fps with
   about 1 ms decode at HiDPI 1080p. In Mac Chrome, 54–61 fps was measured with HEVC
   and 50–60 fps with H.264 while moving. An idle CarPlay screen sends only a few frames.
@@ -102,7 +102,7 @@ adapter's own web page, no terminal needed.
 - **HEVC on startup (full native oc28 build)** restores mode 2 and the HEVC
   flag on every active boot. The player always requests HEVC, ignoring old
   codec choices. Use a browser with HEVC decoding. The iPhone selects the
-  actual codec. The debug overlay shows both the requested and received streams.
+  actual codec. The Chrome preview shows both the requested and received streams.
   Web-only builds keep H.264 and JPEG.
 - **HEVC first picture (from oc23)** With a visible worker-mode player and
   an active wireless CarPlay session, retry the existing receiver keyframe hook
@@ -113,19 +113,15 @@ adapter's own web page, no terminal needed.
 
 - **Black-screen recovery:** the oc19 source keeps the home screen visible until the
   first HEVC picture. With a worker socket, a running session that receives no video
-  gets 5 s on the first connection and 8 s after reconnecting. In oc28, opening
-  on an already running phone with no video after both picture requests gets
-  one video-only retry with 2.5 s of extra grace. Recovery can restart
+  gets 5 s on the first connection and 8 s after reconnecting. In oc28, after
+  two unanswered picture requests and a matching layout reply, the player
+  retries just the video socket at 3 s on an already running phone or 5 s on
+  a cold start. A replacement gets at least 1.25 s. Recovery can restart
   the session twice per load, at least 20 s apart. The released oc15 waits 8 s.
   See [local tests and limits](tools/guest/README.md).
-- **CarPlay window changes (from oc27)** The HEVC player fits the old
-  picture and touch coordinates immediately. Once the window settles for
-  1.25–1.5 s, a difference over 4% in aspect ratio requests a new layout.
-  Auto and Auto HD use exact 16:9 near that ratio, including 1920×1080
-  for a 1920×1100 window. Small toolbar changes and same-aspect resizes keep
-  the existing stream. Changing layout restarts CarPlay on this receiver.
-  A live Mac Chrome test with the oc26 player took 16.36 s to switch from
-  848×782 to 1920×1080 on H.264. HEVC and Tesla validation are pending.
+- **CarPlay window changes** The paired oc28 player switches between
+  fullscreen and side layouts without renegotiating the encoded size.
+  The canvas and input coordinates follow the same confirmed rectangle.
 - **Receiver recovery (oc27)** The supervisor now counts nonzero exits.
   Five failures in 120 seconds restore stock. Clean stops no longer count.
   `tools/flash.sh status` warns about a logged restore, which leaves the web
@@ -176,23 +172,25 @@ A **Video** button (camera icon) next to the player's settings button opens a pa
 
 | Setting | Options |
 |---|---|
-| Display | Paired layouts use 1080p with 100, 120 (default), 140 or 160 DPI. Other builds offer Auto, Auto HD, 540p, 720p, 900p, 1080p and 1440p. |
+| Resolution | Native 1080p (default), Medium 1296p or High 1440p on the paired build. Unpaired builds retain Auto, Auto HD and 540p–1440p. |
 | Frame rate | Native HEVC always requests 60 fps, including after an upgrade from a saved 30 fps preference. Web-only builds offer 30 or 60. |
 | Video | HEVC on native oc28. Web-only builds offer H.264 and JPEG. |
 | Playback | Automatic for native HEVC, including upgrades with a saved Smooth preference. Web-only builds retain Low latency and Smooth. |
-| Video socket | Worker (fast), Page (stock) |
-| Debug overlay | Off, On |
+| Video socket | Worker (fast, default) or Page (stock). Open **Advanced** on the paired build. |
 
-**Save all & reload** confirms a changed DPI on the adapter before reloading the
-paired player. Restart the adapter to apply the new physical display dimensions
-to CarPlay. DPI can affect UI scale. It leaves the pixel count unchanged.
+The paired player opens on Native if a saved preset is no longer available.
+Select a preset to preview the target size for the current window. **Done**
+closes the panel without reloading. After changing the preset or video socket,
+choose **Save all & reload**. A resolution change can reconnect CarPlay once
+(about 10–16 seconds). Switching between side view and fullscreen within a
+preset uses fast resize automatically. Display density stays unchanged.
 
-The panel also shows live stream stats: codec, size, fps shown/received, decode time,
+Open **Advanced** on the paired build for live stream stats including codec, size, fps shown/received, decode time,
 queue, bitrate and bits per pixel, resyncs and frame gaps. It shows touch input delay,
 touch→frame latency, the adapter's Wi-Fi channel, and a **Decoder** line: which hardware
-and software decoders the browser supports, and which configuration is running. The
-**debug overlay** adds a session timeline, last reconnect duration, logged receiver
-exits, stock restores, video-socket counters and converter reports.
+and software decoders the browser supports, and which configuration is running.
+The in-car debug overlay has been removed. The [Chrome preview](#chrome-debug-page)
+still shows the session timeline, reconnect duration and receiver status.
 
 ### Safe updates
 
@@ -237,9 +235,9 @@ contains private keys) or `tools/flash.sh rollback`. See
 ## Known limits
 
 - **First open after another device used the adapter:** one session restart (~15 s) may
-  happen while it learns your window size.
+  happen when the active stream differs from the selected preset.
 - **Very high resolutions cost frame rate:** 2912×1440 gave about 30 fps against 55–60 at
-  window size. **Auto** is recommended for the smoothest picture.
+  window size. Start with **Native** on the paired build or **Auto** on other builds.
 - **Changing to or from JPEG** still needs the phone disconnected before Apply, then a
   reconnect.
 - Still being validated: long idle/return in the car, the in-car codec switch, 802.11ac.
@@ -288,23 +286,44 @@ build/crypto-env/bin/python -I tools/build_patch.py --firmware build/runtime/sto
   --wifi-boot-ht40 --wifi-fast-boot --fast-carplay --out build/fast-carplay.zip
 ```
 
-The paired two-layout build now includes the OpenSSL ARM Poly1305 authentication
+The paired view-area build includes the OpenSSL ARM Poly1305 authentication
 used in `oc28+4a7bc9412755` alongside ChaCha20 NEON. It accepts only the pinned
 receiver. Use `--no-arm-poly1305` to compare with the previous authentication path.
 See [verification and rollback](docs/CRYPTO_RESEARCH.md#arm-poly1305-in-the-oc28-receiver).
 
 `--fast-carplay` overlaps receiver and browser startup after serial and discovery
-checks. The two-area build requests 1920×1080 at 60 fps and switches the visible
-width to 1168 on supported narrow layouts. A silent-session restart can request
-1920×1078 to force a new stream. Both layouts and the selected DPI remain
-available at that height. For measurements only, `--trace-startup`
-samples boot stages, `--trace-cpu` samples CPU, radio and TCP counters and
+checks. The paired player requests 60 fps and selects the closest aspect
+ratio from the three views for the selected preset.
+
+| Preset | Full stream | Wider side view | Narrower side view |
+|---|---|---|---|
+| Native (default) | 1920×1080 | 1184×920 | 1168×1080 |
+| Medium | 2304×1296 | 1424×1106 | 1408×1296 |
+| High | 2560×1440 | 1584×1230 | 1552×1440 |
+
+The 1184×920 window is a test estimate. The browser scales without stretching
+and may leave margins at other aspect ratios. The picture and touch bounds
+change together after the receiver confirms the side view. The browser still
+decodes the full stream in side view. Silent video recovery can request a
+stream two lines shorter and return to the nominal height on a second attempt.
+See the [live resize measurements](docs/CARPLAY_RECEIVER_COMPARISON.md#tracing-resize-on-box_1189b).
+
+Two opt-in [wireless reconnect trials](docs/CARPLAY_RECEIVER_COMPARISON.md#wireless-carplay-reconnect-timing-on-box_1189b)
+target BOX_1189B. With `--fast-carplay`, add `--fast-bt-reconnect` to use a
+hash-checked RAM copy of the stock Bluetooth service with a one-second
+initial auto-connect timer. This timer can affect other Bluetooth modes.
+`--fast-wifi-info` lets wireless CarPlay continue once the first complete
+Wi-Fi settings reply arrives. Both options require a full HEVC build and
+a reboot. Reinstall the previous full package and reboot to revert.
+
+For measurements only, `--trace-startup`
+samples boot stages and up to four clean receiver restarts, `--trace-cpu` samples CPU, radio and TCP counters and
 `--frame-timing` adds 49 bytes per HEVC picture to compare the stream timestamp
 and the receiver's monotonic clock. Leave these probes off for everyday use.
 The flags require a matching full installation.
 
 For the phone-first startup experiment, add `--prewarm-carplay` to the
-two-layout build. When wireless CarPlay starts in HEVC with no browser
+view-area build. When wireless CarPlay starts in HEVC with no browser
 connected, the receiver requests video immediately. This can increase phone
 power consumption and Wi-Fi activity before anyone opens the player.
 Omit the flag and reinstall the full package to disable it. The paired
@@ -323,10 +342,15 @@ Run `build/crypto-env/bin/python -I tools/test_touch_transport.py --firmware sto
 to compare both ARM senders offline and exercise the receiver with split
 and interrupted messages. With a full write, the sender used one send and
 zero heap allocations per event, down from two sends and three allocations.
-End-to-end latency and compatibility on the adapter are unverified.
-To remove this experiment, restore the native backup and reboot before
-installing a build without the option. Omitting the option alone would
-leave the optimized sender paired with the old control reader.
+On BOX_1189B, Mac Chrome sent the launcher and page gestures successfully.
+The [timing results](docs/CARPLAY_RECEIVER_COMPARISON.md#window-sized-hevc-on-box_1189b)
+exclude physical display refresh. Tesla touch latency remains unverified.
+When installing a new HEVC build without `--fast-touch`, the current installer
+checks the live sender. If it differs from stock, the installer restores the
+verified stock sender alongside the standard reader. A missing or damaged
+sender backup stops that transition before any native files are replaced.
+For older packages without this check, restore stock native files and reboot
+before switching from fast touch to a standard build.
 
 Flash a build over the adapter's web API, then power-cycle:
 
@@ -389,9 +413,35 @@ reboot. Once ADB returns, run `tools/flash.sh --usb status` again and check
 the reported build, native status and live video. The installed build ID
 alone cannot prove which receiver is running. To revert a custom build,
 use `--usb update` with the previous matching full package and reboot.
+If the older package lacks fast touch and the current one uses it, restore
+stock native files and reboot first.
 See the [USB reboot observations](docs/DEVICE_REFERENCE.md#wi-fi-radio-static-firmware-2911).
 
 ## Development
+
+### Chrome sanity checks
+
+Run these from the repository root with Node.js, Python 3, unzip, FFmpeg
+with libx265 and libx264, and Chrome with HEVC WebCodecs support. Keep the
+private stock 2.9.11 archive at `build/runtime/stock.zip` or set
+`STOCK_FIRMWARE` to its path. Set `CHROME` if Chrome is outside its default
+macOS location.
+
+```sh
+npm install --prefix build/chrome --no-save --ignore-scripts ws@8
+node tools/test_chrome.cjs
+node tools/test_chrome.cjs --boot
+node tools/test_chrome.cjs --show-boot
+node tools/test_chrome.cjs --full
+```
+
+The quick run checks the three presets, real page reloads, touch mapping
+and stale display reports. Use `--boot` for three Chrome connection checks
+or `--show-boot` to watch a simulated cold start, connection loss and
+recovery in a temporary Chrome window. The full run adds startup, recovery, pacing and timing
+checks. The tests patch the player in memory and use local synthetic video.
+They return a nonzero status on failure. No adapter or firmware build is needed.
+See the [fixture guide](tools/guest/README.md) for individual scenarios.
 
 ### Chrome debug page
 

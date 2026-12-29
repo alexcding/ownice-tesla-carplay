@@ -1,22 +1,26 @@
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 import zipfile,mimetypes,sys,subprocess
 from pathlib import Path
-stock = zipfile.ZipFile(sys.argv[1])
-source = sys.argv[2] == "--source"
-patch = None if source else zipfile.ZipFile(sys.argv[2])
-simulation = sys.argv[3:] == ["--simulate"]
-usb = sys.argv[3:] == ['--usb']
-wifi = sys.argv[3:] == ["--wifi"]
-port = 19116 if wifi else 19115 if usb else 19114 if simulation else 19113
-if source:
-    if not (wifi or usb):
-        raise SystemExit("Use --source with --wifi or --usb and the paired native receiver")
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from player_patches import preview_files
-    preview = preview_files(stock)
-    if wifi:
-        port = 19117
-control = 19002 if usb else 9112 if simulation else 19112
+
+def configure(stock_path, package, options):
+    global stock, source, patch, simulation, usb, wifi, port, preview, control
+    stock = zipfile.ZipFile(stock_path)
+    source = package == "--source"
+    patch = None if source else zipfile.ZipFile(package)
+    simulation = options == ["--simulate"]
+    usb = options == ['--usb']
+    wifi = options == ["--wifi"]
+    port = 19116 if wifi else 19115 if usb else 19114 if simulation else 19113
+    if source:
+        if not (wifi or usb):
+            raise SystemExit("Use --source with --wifi or --usb and the paired native receiver")
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from player_patches import preview_files
+        preview = preview_files(stock)
+        if wifi:
+            port = 19117
+    control = 19002 if usb else 9112 if simulation else 19112
+
 def replace_once(data, old, new):
     if data.count(old) != 1:
         raise ValueError(f"Expected one {old!r}")
@@ -102,8 +106,8 @@ class Handler(BaseHTTPRequestHandler):
         # Optional first-keyframe loss, local test only. The normal player
         # and firmware archives never discard video to run this experiment.
         if wifi and path == '/assets/index.0917c25d.js':
-            data=replace_once(data,b'new Worker("./worker.js?smooth="+(__zq.smooth?1:0))',
-                b'new Worker("./worker.js?smooth="+(__zq.smooth?1:0)+(location.search==="?miss"?"&miss=1":""))')
+            data=replace_once(data,b'smooth="+(__zq.smooth?1:0))',
+                b'smooth="+(__zq.smooth?1:0)+(location.search==="?miss"?"&miss=1":""))')
             data=replace_once(data,b'Xn(!0);return true})',
                 b'if(location.search==="?miss")A.postMessage({id:"testResume"});Xn(!0);return true})')
             data=replace_once(data,b'const D=R.data||{};',
@@ -126,6 +130,12 @@ class Handler(BaseHTTPRequestHandler):
                 data=replace_once(data,b'9002|9112',f'9002|{control}'.encode())
             if usb or wifi:
                 data=replace_once(data,b'const startup = {};',b'const startup = window.usbStartup = {};')
+                # Local A/B test only. Do not save a resolution choice or
+                # change the browser settings used by the next normal load.
+                if b'const PAIRED_RECEIVER = true;' in data and b'const FAST_SIZES =' in data:
+                    data=replace_once(data,b'const settings = load();',
+                        b'const settings = load();if(["?views","?views720","?viewsside"].includes(location.search))'
+                        b'Object.assign(settings,{res:location.search.slice(1),resolutionChosen:true});')
         if path=='/player.html':
             data=replace_once(data,b'<head>',b'''<head><script>
             /* simulator codec override */
@@ -155,7 +165,7 @@ class Handler(BaseHTTPRequestHandler):
                 data=replace_once(data,b":19112/",b":9002/" if wifi else b":19002/")
                 if wifi:
                     data=replace_once(data,b"USB | session",b"Wi-Fi | session")
-                if self.path.endswith('?timing') or (wifi and self.path.endswith('?miss')):
+                if self.path.endswith(('?timing','?views','?views720','?viewsside')) or (wifi and self.path.endswith('?miss')):
                     script=Path(__file__).with_name('timing.js').read_bytes()
                     data=replace_once(data,b'</body>',b'<script>'+script+b'</script></body>')
             if simulation:
@@ -203,4 +213,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Security-Policy'  ,f"default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; connect-src 'self' {sockets}")
         self.end_headers()
         self.wfile.write(data)
-ThreadingHTTPServer(('127.0.0.1',port),Handler).serve_forever()
+if __name__ == "__main__":
+    configure(sys.argv[1], sys.argv[2], sys.argv[3:])
+    ThreadingHTTPServer(('127.0.0.1',port),Handler).serve_forever()

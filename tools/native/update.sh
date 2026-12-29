@@ -32,6 +32,38 @@ fail_restore() {
 [ -f "$LIST" ] && [ -f "$META/restore.sh" ] || { log "package lacks $META files, aborted; nothing changed"; exit 1; }
 command -v md5sum >/dev/null 2>&1 || { log "md5sum missing, aborted; nothing changed"; exit 1; }
 
+# Fast touch changes both ends of the control connection. An ordinary HEVC
+# install supplies a reader only. Check the live sender even if an earlier
+# installation already dropped it from the installed manifest.
+SENDER=usr/z-loader/lib/libzlink.so
+READER=usr/z-loader/lib/libzlink-main.so
+STOCK_SENDER=c88cfb03339a565e3972585c7945600d
+restore_sender=0
+has_reader=0
+has_sender=0
+while read -r sum path; do
+  case "$path" in
+    "$READER") has_reader=1 ;;
+    "$SENDER") has_sender=1 ;;
+  esac
+done < "$LIST"
+if [ "$has_reader" = 1 ] || [ "$has_sender" = 1 ] || [ -e "./$READER" ] || [ -e "./$SENDER" ]; then
+  if [ "$has_reader" != 1 ] || [ ! -f "./$READER" ] ||
+     { [ "$has_sender" = 1 ] && [ ! -f "./$SENDER" ]; } ||
+     { [ "$has_sender" = 0 ] && [ -e "./$SENDER" ]; }; then
+    log "incomplete touch transport in package, aborted; nothing changed"
+    exit 1
+  fi
+  if [ "$has_sender" = 0 ] && [ "$(md5 "$ROOT/$SENDER")" != "$STOCK_SENDER" ]; then
+    if [ ! -f "$ZQ/stock/COMPLETE" ] || [ ! -f "$ZQ/stock/$SENDER" ] ||
+       [ "$(md5 "$ZQ/stock/$SENDER")" != "$STOCK_SENDER" ]; then
+      log "stock touch sender unavailable, aborted; nothing changed"
+      exit 1
+    fi
+    restore_sender=1
+  fi
+fi
+
 # 1. Back up the stock files once. A file that is not the stock build means an
 #    earlier native install is still active without a backup: refuse.
 if [ ! -f "$ZQ/stock/COMPLETE" ]; then
@@ -89,6 +121,13 @@ sync
 #    old mapping instead of reading a half-written library. Remove them from the
 #    package afterwards so the copy below does not overwrite them in place.
 touch "$ZQ/active"
+if [ "$restore_sender" = 1 ]; then
+  cp -p "$ZQ/stock/$SENDER" "$ROOT/$SENDER.zq-new" &&
+    [ "$(md5 "$ROOT/$SENDER.zq-new")" = "$STOCK_SENDER" ] &&
+    mv -f "$ROOT/$SENDER.zq-new" "$ROOT/$SENDER" ||
+    fail_restore "restoring the stock touch sender failed"
+  log "restored stock touch sender for the standard reader"
+fi
 while read -r sum path; do
   [ -n "$path" ] || continue
   [ -f "./$path" ] || continue
