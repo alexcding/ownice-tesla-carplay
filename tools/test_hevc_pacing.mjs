@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
-const source = readFileSync(new URL("../player/worker.js", import.meta.url), "utf8");
-function run(input, {reset, queued=false, smooth=false, hevc=true, resetId="ResetRenderer", dragAt=[], early=false, generation=0}={}) {
+const source = readFileSync(process.argv[2] || new URL("../player/worker.js", import.meta.url), "utf8");
+function run(input, {reset, queued=false, smooth=false, hevc=true, resetId="ResetRenderer", dragAt=[], touchAt=[], early=false, generation=0}={}) {
   const timers = new Map(), drawn = [], closed = [], notes = [];
   let time = 0, sequence = 0, listener;
   const context = vm.createContext({
@@ -24,6 +24,7 @@ function run(input, {reset, queued=false, smooth=false, hevc=true, resetId="Rese
   }
   for (const [i,t] of input.entries()) {
     advance(t);
+    if (touchAt.includes(i)) listener({data:{id:"Touch",generation}});
     if (dragAt.includes(i)) listener({data:{id:"Drag",generation,early}});
     context.frame = {timestamp:i,close:()=>closed.push(i)};
     vm.runInContext("arrivals.set(frame.timestamp,performance.now()); onDecoded(frame)",context);
@@ -79,25 +80,27 @@ assert.deepEqual(recovered.map(([i])=>i),recovering.map((_,i)=>i));
 assert.ok(recovered.slice(-30).every(([i,t])=>t-recovering[i]<4));
 assert.ok(recovered.every(([,t],i)=>!i || t-recovered[i-1][1]<21));
 assert.deepEqual(run([0,1,2,300]).drawn.at(-1),[3,300]);
-// A drag hint limits new picture deadlines, preserves pending order,
-// expires after release, and cannot affect a replacement session.
+// Only coalesce already-decoded pictures in the same interactive slot.
+// The newest frame inherits the original deadline, even under continuous load.
 const dragInput = [0,1,2,19,36,250,251,252,269];
 const normal = run(dragInput).drawn;
-const direct = run(dragInput,{dragAt:[2]}).drawn;
-assert.deepEqual(direct.map(d=>d[0]),normal.map(d=>d[0]));
-assert.deepEqual(direct.slice(0,3),normal.slice(0,3));
-assert.equal(direct[3][1],38);
-assert.equal(direct[4][1],50);
-assert.ok(direct[4][1] < normal[4][1]);
-assert.deepEqual(direct.slice(5),normal.slice(5));
-assert.deepEqual(run(dragInput,{dragAt:[0],generation:1}).drawn,normal);
-assert.deepEqual(run(dragInput,{dragAt:[0],reset:0}).drawn,run(dragInput,{reset:0}).drawn);
-assert.deepEqual(run(series,{dragAt:[0,5,10]}).drawn,run(series).drawn);
+const direct = run(dragInput,{touchAt:[0]}).drawn;
+assert.deepEqual(direct.slice(0,4),[[0,0],[2,9],[3,21],[4,36]]);
+assert.deepEqual(direct.slice(4),normal.slice(5));
+assert.deepEqual(run(dragInput,{dragAt:[2]}).drawn.slice(0,2),[[0,0],[2,10]]);
+assert.deepEqual(run([0,1,2,3],{touchAt:[3]}).drawn,[[0,0],[3,11]]);
+assert.deepEqual(run([0,1,2,3,4,5,6,7,8,9],{touchAt:[0]}).drawn,[[0,0],[8,8],[9,17]]);
+for(const hint of ["touchAt","dragAt"]) {
+  const opts = {[hint]:[0]};
+  assert.deepEqual(run(dragInput,{...opts,generation:1}).drawn,normal);
+  assert.deepEqual(run(dragInput,{...opts,reset:0}).drawn,run(dragInput,{reset:0}).drawn);
+  assert.deepEqual(run(series,{[hint]:[0,5,10]}).drawn,run(series).drawn);
+  assert.deepEqual(run(dragInput,{...opts,hevc:false,smooth:true}).drawn,
+    run(dragInput,{hevc:false,smooth:true}).drawn);
+}
 const short = [0,1,2,19,125,126,127,144];
-const swipe = run(short,{dragAt:[0], early:true}).drawn;
-assert.equal(swipe[3][1],38);
-assert.deepEqual(swipe.slice(4),run(short).drawn.slice(4));
-assert.ok(swipe[7][1]>run(short,{dragAt:[0]}).drawn[7][1]);
+assert.deepEqual(run(short,{dragAt:[0], early:true}).drawn.slice(-4),run(short).drawn.slice(-4));
+assert.deepEqual(run(short,{dragAt:[0], early:true,touchAt:[3]}).drawn.slice(-3),[[4,125],[6,134],[7,146]]);
 assert.equal(run([0,1,2,3,4,5,6,7,8],{hevc:false,smooth:true}).drawn.length,9);
 for (const resetId of ["ResetRenderer", "ClearBuffer"]) {
   assert.deepEqual(run([0,1,2,3],{reset:2,resetId}).drawn,[[0,0],[3,3]]);

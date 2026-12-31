@@ -59,7 +59,8 @@ const sideFirst = !automatic && process.argv.includes("--side-first");
 const pairedSide = sideFirst || (dynamic && !unaligned && files["/zq-settings.js"].includes('key:"viewsside"'));
 assert.ok(!sideFirst || !(compact || dynamic));
 const fullWidth = sideFirst ? 1184 : compact ? 1280 : profile.w;
-const wide = !unaligned && !compact && !dynamic && (picker || settings.includes("wide:{w:1184,h:920}"));
+const fullHeightSide = settings.includes("ratio <= 4/3") && profile.key === "auto";
+const wide = !fullHeightSide && !unaligned && !compact && !dynamic && (picker || settings.includes("wide:{w:1184,h:920}"));
 const sideWidth = compact ? 784 : wide ? profile.wide[0] : profile.side;
 const sideIndex = wide ? 2 : 1;
 const fullHeight = sideFirst ? 920 : compact ? 720 : profile.h;
@@ -374,7 +375,7 @@ function finish({results=[],selection=[],theme=[],panelCheck=[],stages,moving,id
       assert.equal(r.kicks,0);
       assert.equal(r.decoded,fullWidth+"x"+streamHeight);
       assert.match(r.codec,/^(hvc1|hev1)/);
-      assert.deepEqual(r.bounds,{w:sideWidth,h:profile.wide[1]});
+      assert.deepEqual(r.bounds,{w:sideWidth,h:wide?profile.wide[1]:streamHeight});
     }
     return;
   }
@@ -454,7 +455,7 @@ function finish({results=[],selection=[],theme=[],panelCheck=[],stages,moving,id
   assert.deepEqual(changes,[]);
   if (picker) {
     const alternate = profiles.find(p=>p!==profile);
-    const preview = p => "Side view · "+(unaligned ? [p.side,p.h] : p.wide).join("×");
+    const preview = p => "Side view · "+(unaligned || (settings.includes("ratio <= 4/3") && p.key==="auto") ? [p.side,p.h] : p.wide).join("×");
     assert.deepEqual(panelCheck,{
       dpi:false, apply:"Done", buttons:1, fps30:false, selected:profile.label,
       choices:[...profiles.map(p=>p.label),"Worker (fast)","Page (stock)","Done"],

@@ -1,0 +1,78 @@
+--- reader.js
++++ reader.js
+@@ -205,25 +205,4 @@
+ }
+ 
+-// CPNA carries alternate CarPlay audio independently of buffered media.
+-// Duplicate mono to both front channels, even on a discrete 5.1 output.
+-function readGuidance(data,ctx){
+-  if(data.byteLength<=12 || data.byteLength>4108)return null;
+-  const v=new DataView(data),channels=v.getUint8(5),bits=v.getUint8(6),rate=v.getUint32(8,true);
+-  if(v.getUint32(0)!==0x43504e41 || v.getUint8(4)!==1 || v.getUint8(7)!==0 ||
+-     (channels!==1 && channels!==2) || (bits!==16 && bits!==24) ||
+-     rate<8000 || rate>48000)return null;
+-  const step=bits/8,frames=(data.byteLength-12)/(step*channels);
+-  if(!Number.isInteger(frames))return null;
+-  const pcm=ctx.createBuffer(2,frames,rate);
+-  for(let c=0;c<2;c++){
+-    const plane=pcm.getChannelData(c);
+-    for(let i=0,p=12+(c%channels)*step;i<frames;i++,p+=step*channels){
+-      plane[i]=bits===16?v.getInt16(p,true)/32768:
+-        ((v.getInt8(p+2)<<16)|v.getUint16(p,true))/8388608;
+-    }
+-  }
+-  return pcm;
+-}
+-
+ function createCarAudio(selected) {
+   let ctx, next=0, idle, prompt, lastPacket=0;
+@@ -239,33 +218,5 @@
+   const stats={frames:0,underruns:0,resets:0,leadMs:0,maxLeadMs:0,gapMs:0,
+     get peakDb(){return meter.read(performance.now())}};
+-  const nodes=new Set(),guides=new Set();
+-  let guideNext=0;
+-  function clearGuidance(){
+-    for(const node of guides){node.onended=null;node.stop();node.disconnect()}
+-    guides.clear();guideNext=0;
+-  }
+-  function playGuidance(data){
+-    if(localStorage.getItem("ownice.carplay.audio")==="phone")return;
+-    if(!ctx || ctx.state!=="running" && !prompt)prime();
+-    const pcm=readGuidance(data,ctx);
+-    if(!pcm)return;
+-    format.noteFramed();
+-    if(ctx.state!=="running" && !prompt){
+-      prompt=setTimeout(()=>{button.hidden=ctx?.state==="running"},300);
+-    }
+-    // Queue the opening syllable even if resume() has not settled yet.
+-    const now=ctx.currentTime;
+-    if(guideNext>now+1 || guides.size>=128)clearGuidance();
+-    const node=ctx.createBufferSource();
+-    node.buffer=pcm;
+-    node.connect(ctx.destination);
+-    guides.add(node);
+-    node.onended=()=>{guides.delete(node);node.disconnect()};
+-    guideNext=Math.max(guideNext,now+.025);
+-    node.start(guideNext);guideNext+=pcm.duration;
+-    meter.add(pcm,performance.now());
+-    stats.guideRate=pcm.sampleRate;
+-    stats.guidePackets=(stats.guidePackets||0)+1;
+-  }
++  const nodes=new Set();
+   const aac=createCarAAC(data=>{
+     if(!selected() || ctx?.state!=="running")return;
+@@ -311,5 +262,4 @@
+     button.hidden=true;
+     clear();
+-    if(!keepRunning)clearGuidance();
+     if(resetFormat)format.reset();
+     if(surround && ctx)route(2);
+@@ -332,8 +282,4 @@
+   function push(data){
+     if(!selected())return false;
+-    if(data.byteLength>=4 && new DataView(data).getUint32(0)===0x43504e41){
+-      playGuidance(data);
+-      return true;
+-    }
+     const frame=readCar51(data);
+     if(frame)format.noteFramed();

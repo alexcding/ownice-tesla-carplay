@@ -1,0 +1,17 @@
+--- reader.js
++++ reader.js
+@@ -246,5 +246,5 @@
+   }
+   function playGuidance(data){
+-    if(window.carAudioOnPhone)return;
++    if(localStorage.getItem("ownice.carplay.audio")==="phone")return;
+     if(!ctx || ctx.state!=="running" && !prompt)prime();
+     const pcm=readGuidance(data,ctx);
+@@ -295,6 +295,5 @@
+   function activate(e){
+     if(!e.isTrusted || e.target?.closest?.("#audio-check") || !selected())return;
+-    // A tap can unlock audio before the first INIT. Once sent, its route wins.
+-    if(!ctx && (window.carAudioOnPhone ?? (localStorage.getItem("ownice.carplay.audio")==="phone")))return;
++    if(!ctx && localStorage.getItem("ownice.carplay.audio")==="phone")return;
+     if(ctx?.state!=="running")prime();
+   }

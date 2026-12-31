@@ -3,7 +3,7 @@
 // It does not prove which rectangle iOS drew.
 function createViewAreas({ready, send, submitted, refresh, report, viewProfile}) {
   let timer, generation = 0, current = null, requested = null;
-  let profile, sourceHeight;
+  let profile, sourceHeight, lastSwitch = -Infinity;
   let counter = Math.floor(Math.random() * 16384);
   let source = "waiting";
   const valid = id => generation === id && ready() && !document.hidden;
@@ -11,6 +11,7 @@ function createViewAreas({ready, send, submitted, refresh, report, viewProfile})
     clearTimeout(timer);
     generation++;
     current = requested = null;
+    lastSwitch = -Infinity;
     profile = null;
     source = "waiting";
     report("");
@@ -19,6 +20,7 @@ function createViewAreas({ready, send, submitted, refresh, report, viewProfile})
     if (source === "waiting" || source === "unsupported" || width < 320 || height < 240) return;
     const index = profile.area(width, height);
     if (requested === index) return;
+    const initial = requested === null && lastSwitch === -Infinity;
     clearTimeout(timer);
     requested = index;
     const id = ++generation;
@@ -49,7 +51,7 @@ function createViewAreas({ready, send, submitted, refresh, report, viewProfile})
       report(name + " requested");
       // Tag both the request and status. The device may still serve an older
       // report or a partially written file when the control message arrives.
-      try { send(word); } catch { unconfirmed(name + " unsent"); return; }
+      try { send(word); lastSwitch = performance.now(); } catch { unconfirmed(name + " unsent"); return; }
       // A 300 ms iOS animation can outlast the first few status replies.
       // Retry only the read-only query. Never issue the switch twice.
       const waits = [30, 40, 60, 90, 140, 220, 350, 500, 650];
@@ -96,7 +98,10 @@ function createViewAreas({ready, send, submitted, refresh, report, viewProfile})
       }
       if (id === generation) unconfirmed(name + " unconfirmed");
     }
-    timer = setTimeout(submit, 40);
+    // Skip intermediate Tesla window sizes and let the previous 300 ms
+    // phone animation finish before submitting the final rectangle.
+    const delay = Math.max(initial ? 40 : 160, lastSwitch + 360 - performance.now());
+    timer = setTimeout(submit, delay);
   }
   return {
     reset, schedule,

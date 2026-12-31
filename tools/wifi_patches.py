@@ -8,17 +8,10 @@ only into the runtime copy /dev/hostapd.conf, never into /etc/hostapd.conf:
 check-hostap.sh restores /etc/hostapd.conf as its last-resort fallback, so that
 fallback stays the stock 802.11n config.
 
-The box can only be reflashed over this AP, so every failure path ends in 802.11n:
 - VHT only on a fixed channel (wifi-channel-mode == wifi-channel) in 36-48 or
   149-161. z-tesla's auto modes move the AP to random channels at runtime with
   `hostapd_cli set channel` and never update the 80 MHz center.
-- If hostapd does not reach state=ENABLED with VHT, strip it and restart stock;
-  the next boot then runs 802.11n too (counter set to 2).
-- Boot counter /usr/z-loader/zq-vht-fails: set before each VHT start, cleared once
-  a station joins. After two VHT boots without a station, the next boot runs
-  802.11n and resets the counter (an AP that is up but unreachable recovers on
-  every third power cycle). Any station counts, including a wireless-CarPlay
-  phone on this AP, so an AP only the car cannot join is not detected.
+- If hostapd does not reach state=ENABLED with VHT, strip it and restart stock for this boot.
 - A watcher drops VHT once z-tesla changes the channel mode, country or channel
   at runtime, and re-enables the AP if that switch left it down.
 - check-hostap.sh strips VHT on its second failed restart, before its own
@@ -37,12 +30,8 @@ AP starts (start_bss_network -> ch_switch_notify), so hostapd runs 20 MHz althou
 hostapd.conf asks for HT40. A background loop asks the driver again for 40 MHz through
 /proc/net/rtl8821cs/wlan0/change_bss_chbw once the AP is up, and after each channel
 change. Verified once on BOX_1189B: 72 -> 150 Mbit/s. If the AP is not ENABLED 5 s after
-a request it reverts to 20 MHz, and re-enables the AP if it is still down. A counter
-(/usr/z-loader/zq-ht40-fails, written before each request, cleared on success) turns
-the fix off for good after two failed boots ("off <zq-build>", the version plus a
-content hash; older packages: webversion); flashing a different
-build clears it. One request per channel per boot: if the AP is restarted on the
-same channel it stays at 20 MHz until the next boot.
+a request it reverts to 20 MHz, and re-enables the AP if it is still down. One request per
+channel per boot: if the AP is restarted on the same channel it stays at 20 MHz until the next boot.
 
 40 MHz experiment (--wifi-bw40-test, implies --wifi-diag): **changes the radio once.**
 On the first boot after flashing, the diagnostics job asks the RTL8821CS driver for
@@ -63,7 +52,6 @@ SOFTAP_PATH = "etc/wlan-softap.sh"
 CHECK_HOSTAP_PATH = "etc/check-hostap.sh"
 
 STRIP_VHT = "sed -i '/^ieee80211ac=/d;/^vht_/d' /dev/hostapd.conf"
-VHT_FAILS = "/usr/z-loader/zq-vht-fails"
 
 SOFTAP_PATCHES = [
     ("add 802.11ac 80 MHz settings on a fixed channel",
@@ -78,17 +66,6 @@ SOFTAP_PATCHES = [
      "\t\t36|40|44|48) vht_center=42 ;;\n"
      "\t\t149|153|157|161) vht_center=155 ;;\n"
      "\tesac\n"
-     "fi\n"
-     "#two VHT boots in a row without a station: run this boot with 802.11n\n"
-     'if [ -n "$vht_center" ]; then\n'
-     f"\tvht_fails=$(cat {VHT_FAILS} 2>/dev/null)\n"
-     "\tif [ \"${vht_fails:-0}\" -ge 2 ]; then\n"
-     '\t\techo "802.11ac: no station on the last two boots, using 802.11n"\n'
-     f"\t\trm -f {VHT_FAILS}\n"
-     "\t\tvht_center=\n"
-     "\telse\n"
-     f"\t\techo $((${{vht_fails:-0}} + 1)) > {VHT_FAILS}\n"
-     "\tfi\n"
      "fi\n"
      'if [ -n "$vht_center" ]; then\n'
      "\tprintf 'ieee80211ac=1\\nvht_oper_chwidth=1\\nvht_oper_centr_freq_seg0_idx=%s\\n' $vht_center >> /dev/hostapd.conf\n"
@@ -129,7 +106,6 @@ SOFTAP_PATCHES = [
      "\tdone\n"
      "\tif [ $vht_ok == 0 ]; then\n"
      '\t\techo "802.11ac start failed, using 802.11n"\n'
-     f"\t\techo 2 > {VHT_FAILS}\n"
      f"\t\t{STRIP_VHT}\n"
      "\t\tkillall -9 hostapd hostapd-airplay 2>/dev/null\n"
      "\t\tvht_center=\n"
@@ -139,7 +115,7 @@ SOFTAP_PATCHES = [
      "\n"
      "#ownice: z-tesla re-applies channel, mode and country at runtime (disable, set channel,\n"
      "#enable) without the 80 MHz center. Once any of them changes, drop VHT and bring the\n"
-     "#AP back if the switch left it down. Also clears the boot counter once a station joins.\n"
+     "#AP back if the switch left it down.\n"
      'if [ -n "$vht_center" ]; then\n'
      "\t(\n"
      "\t\tcountry=$(cat /usr/z-loader/country)\n"
@@ -148,9 +124,6 @@ SOFTAP_PATCHES = [
      "\t\t\tsleep 2\n"
      "\t\t\tst=$(hostapd_cli -i wlan0 status 2>/dev/null)\n"
      '\t\t\tcase "$st" in *state=ENABLED*) was_up=1 ;; esac\n'
-     f"\t\t\tif [ -f {VHT_FAILS} ] && hostapd_cli -i wlan0 all_sta 2>/dev/null | grep -qE '^([0-9a-f]{{2}}:){{5}}'; then\n"
-     f"\t\t\t\trm -f {VHT_FAILS}\n"
-     "\t\t\tfi\n"
      "\t\t\tm=$(cat /usr/z-loader/wifi-channel-mode)\n"
      "\t\t\tc=$(cat /usr/z-loader/country)\n"
      '\t\t\tch=$(echo "$st" | grep "^channel=" | cut -d= -f2)\n'
@@ -221,7 +194,7 @@ DIAG_PATCHES = {
          '\techo "== hardware" >> $out\n'
          "\tcat /usr/z-loader/zj_hardware >> $out 2>&1\n"
          '\techo "== settings" >> $out\n'
-         "\tfor f in wifi-channel wifi-channel-mode apchannel country zq-vht-fails; do\n"
+         "\tfor f in wifi-channel wifi-channel-mode apchannel country; do\n"
          '\t\techo "$f=$(cat /usr/z-loader/$f 2>/dev/null)" >> $out\n'
          "\tdone\n"
          '\techo "== hostapd.conf in use" >> $out\n'
@@ -320,7 +293,6 @@ BW40_PATCHES = {
 }
 
 
-HT40_FAILS = "/usr/z-loader/zq-ht40-fails"
 
 HT40_PATCHES = {
     SOFTAP_PATH: [
@@ -332,26 +304,10 @@ HT40_PATCHES = {
          "\n"
          "#ownice: 40 MHz. The RTL8821CS driver reports 20 MHz when the AP starts (hostapd follows);\n"
          "#ask it again through change_bss_chbw once the AP is up and after each channel change.\n"
-         "#Not ENABLED 5 s later: back to 20 MHz. Two failed boots: off until a different build is flashed.\n"
+         "#Not ENABLED 5 s later: back to 20 MHz.\n"
          "zq_cc=/proc/net/rtl8821cs/wlan0/change_bss_chbw\n"
          "if [ -f $zq_cc ]; then\n"
          "(\n"
-         "\tzq_ver=$(cat /usr/z-loader/zq-build 2>/dev/null || cat /usr/z-loader/webversion 2>/dev/null)\n"
-         f"\tzq_fails=$(cat {HT40_FAILS} 2>/dev/null)\n"
-         '\tcase "$zq_fails" in\n'
-         '\t\t"off $zq_ver")\n'
-         '\t\t\techo "40 MHz: off after two failed boots (flash a different build to retry)"\n'
-         "\t\t\texit 0 ;;\n"
-         "\t\toff*)\n"
-         f"\t\t\tzq_fails=\n"
-         f"\t\t\trm -f {HT40_FAILS} ;;\n"
-         "\tesac\n"
-         '\tif [ "${zq_fails:-0}" -ge 2 ]; then\n'
-         '\t\techo "40 MHz: failed on the last two boots, turning it off"\n'
-         f'\t\techo "off $zq_ver" > {HT40_FAILS}\n'
-         "\t\tsync\n"
-         "\t\texit 0\n"
-         "\tfi\n"
          "\tzq_last=\n"
          "\tsleep 15\n"
          "\twhile true; do\n"
@@ -366,15 +322,10 @@ HT40_PATCHES = {
          '\t\tcase "$zq_st" in *state=ENABLED*) ;; *) zq_off= ;; esac\n'
          '\t\tif [ -n "$zq_off" ] && [ "$zq_sec" == "0" ] && [ "$zq_ch" != "$zq_last" ]; then\n'
          "\t\t\tzq_last=$zq_ch\n"
-         f"\t\t\techo $((${{zq_fails:-0}} + 1)) > {HT40_FAILS}\n"
-         "\t\t\tsync\n"
          '\t\t\techo "40 MHz: requesting $zq_ch 1 $zq_off"\n'
          '\t\t\techo "$zq_ch 1 $zq_off" > $zq_cc\n'
          "\t\t\tsleep 5\n"
-         '\t\t\tif hostapd_cli -i wlan0 status 2>/dev/null | grep -q "state=ENABLED"; then\n'
-         f"\t\t\t\trm -f {HT40_FAILS}\n"
-         "\t\t\t\tzq_fails=\n"
-         "\t\t\telse\n"
+         '\t\t\tif ! hostapd_cli -i wlan0 status 2>/dev/null | grep -q "state=ENABLED"; then\n'
          '\t\t\t\techo "40 MHz: AP not enabled, back to 20 MHz"\n'
          '\t\t\t\techo "$zq_ch 0 0" > $zq_cc\n'
          "\t\t\t\tsleep 5\n"

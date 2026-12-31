@@ -105,13 +105,39 @@ Use `--trace-cpu` with the complete build in the README for a bounded test. The 
 
 ## 4. Check the full input path before adding pinch gestures
 
-[LIVI](https://github.com/f-io/LIVI/blob/2dc684519052b91a3c7ab5c5306ce81def8d9538/native/crates/livi-cp/src/hid.rs#L10-L14) defines two touch slots and [packs both contacts](https://github.com/f-io/LIVI/blob/2dc684519052b91a3c7ab5c5306ce81def8d9538/native/crates/livi-cp/src/hid.rs#L121-L131) into an input report. [CatPlay](https://github.com/catplay-labs/catplay/blob/e1cf6b04bc2ffba7033274e017ecca68106352ae/carplay/catplay_carplay/src/carplay_rx/sink/session_handle.rs#L113-L132) adds a touch timestamp when its clocks are synchronized. The T3 player accepts only the primary pointer. The existing one-contact messages do not establish support for two simultaneous contacts.
+[LIVI](https://github.com/f-io/LIVI/blob/2dc684519052b91a3c7ab5c5306ce81def8d9538/native/crates/livi-cp/src/hid.rs#L10-L14) defines two touch slots and [packs both contacts](https://github.com/f-io/LIVI/blob/2dc684519052b91a3c7ab5c5306ce81def8d9538/native/crates/livi-cp/src/hid.rs#L121-L131) into an input report. [CatPlay](https://github.com/catplay-labs/catplay/blob/e1cf6b04bc2ffba7033274e017ecca68106352ae/carplay/catplay_carplay/src/carplay_rx/sink/session_handle.rs#L113-L132) adds a touch timestamp when its clocks are synchronized. [DashPlay](https://github.com/hlwhl/dashplay-rust/blob/main/crates/airplay-cp/src/hid.rs) also keeps the same slot ID when the other finger lifts.
 
-**Result** — The available browser sender carries only one x/y/down tuple. The pointer tests now check that a second finger cannot move or release a primary drag, including during a resize. The receiver's two-contact HID support remains unverified, so pinch is disabled.
+### Two contacts on BOX_1189B
 
-**Verification** — If supported, test pinch, cancellation, and lifting one finger during a resize. Recheck the bottom-left launcher and slider in both layouts.
+The baseline player uses one primary pointer. The paired `2.9.11-oc28+ff4751c67054` build enables two touch contacts during an active wireless CarPlay session. Slot 0 keeps the original low 16-bit coordinates and down flag. Bits 16–29 of each coordinate carry the other finger. Bit 30 in X marks slot 1 present and bit 30 in Y marks it down. The installed serializer and receiver preserve these nonnegative integers. The native library advertises two finger collections and submits a 12-byte HID report with fixed IDs 0 and 1. Mouse and other projections retain one pointer.
 
-`player/zq-settings.js:195–204,224–271` · `tools/player_patches.py:163–179`
+The USB install and reboot matched both version markers and the five public player files. On iPhone connection, `zq-touch-hid.txt` returned `0000006d 00000a00 000005a0` (packer check passed, 109 descriptor bytes, 2560 × 1440). The first two-finger submission returned `0000000c 00000002 00000000` (12 bytes, two contacts, status zero). This diagnostic does not contain finger coordinates.
+
+A USB test controller exercised the installed JavaScript handlers, coordinate mapping and sender against the actual adapter and connected iPhone. HEVC frames showed zoom in and out in Apple Maps and zoom out in Google Maps. A single tap returned to the launcher after each test. One display reconnect needed the existing temporary height recovery. The Tesla browser's physical input and simultaneous touch during a live layout change remain unverified.
+
+Build with `python3 -I tools/native/multitouch/build.py` using the pinned local `install-103.zip` and `touch103.zip` archives. Run `tools/native/multitouch/test_arm.py` in the crypto test environment and `node tools/native/multitouch/test_pointer.mjs <cast-settings.js> <cast-main.js>` on the paired scripts. The update is specific to the preceding touch103 build. Its reverse is `build/carplay-audio/restore-multitouch.zip` (93d3b91f8b45). Reboot after either install, then reload Home. Retain the original native recovery path.
+
+### Two-contact input without the gesture overlay on BOX_1189B
+
+Player `2.9.11-oc28+631fce1519c8` removes the Gestures palette and its timer callback.
+The settings script matches the original two-contact build byte for byte.
+After the USB update all seven Home files matched the package. The installed
+scripts passed both modes in `test_pointer.mjs`. Reloading Chrome restored
+the live Apple Music screen with the top-right playback controls clear.
+No reboot or new pairing was needed. This check did not exercise a physical
+two-finger gesture on the Tesla display.
+
+Build with `python3 -I tools/native/multitouch/remove_overlay.py` from the
+pinned NVA package. To restore the optional palette and prior startup
+version checks, use `build/carplay-audio/restore-touch-only.zip` and reload.
+
+### Earlier floating gesture controls on BOX_1189B
+
+The web-only `2.9.11-oc28+6e7e68a06775` update adds a movable **Gestures** control during CarPlay projection. Select zoom, rotation or tilt, then tap the target. The control moves the gesture inward near the display edges to keep both fingers on the canvas. Each gesture releases automatically. Drag the control to reach the part of the screen it covers.
+
+USB verification matched all seven web files and markers. A test controller ran the installed handlers with a local layout fixture and sent their output to the real adapter and iPhone. Live Apple Maps video showed zoom in and out, rotation both ways and tilt both ways. A tap returned to the launcher afterward. Actual Tesla touchscreen interaction and visual placement remain unverified. Other CarPlay apps may ignore unsupported gestures.
+
+Build from the pinned multitouch archive with `python3 -I tools/native/multitouch/overlay.py`. Run `node tools/native/multitouch/test_overlay.cjs <cast-settings.js> <cast-main.js>` against the deployed scripts. The reverse package `build/carplay-audio/restore-gesture-overlay.zip` returns to ff4751c67054. Reload the page after either update.
 
 ## 5. Verify map night mode before adding controls
 
@@ -803,3 +829,82 @@ startup, before the resize tests. The same symptom occurred on the previous
 baseline. Reproduce with the +86d544175c2b flags above, without the
 controller trace. Use `--side-first` with the [live test](../tools/guest/README.md).
 To undo the change, reinstall the archived +86d544175c2b package and reboot.
+
+### Parking retry timer on BOX_1189B, 2.9.11-oc28+d54550133caa
+
+[Apple's wireless reconnect guidance](https://developer.apple.com/videos/play/wwdc2017/717/?time=1756)
+distinguishes manual disconnects from lost reachability. The existing native
+receiver owns CarPlay Control, device selection and Bluetooth fallback.
+This change only affects the delay once the native Bluetooth scheduler
+has been invoked. It cannot rearm a cancelled scheduler or establish why
+the original parking failure happened.
+
+The previous +91acf30a11fe startup trace already showed the one-second AU
+variant. The gocsdk scheduler at 0x100c0 increases the next delay by five
+seconds and saturates at 60 seconds. The launcher now limits it to 15
+seconds in the checked RAM copy. The two calls to 0xff7c, the manual
+cancel path and the HFP check remain intact. The interval also applies
+to other users of this scheduler. An absent phone could mean more radio
+activity. A 15-second timer is not a bound on connection completion.
+
+Build with `python3 -I tools/native/multitouch/parking.py --firmware <stock.zip>`
+from the pinned recovery and receiver-audio packages. The stock executable
+is untouched. The original gate selects stock if RAM preparation fails.
+Rollback from this build uses `restore-parking.zip` and a reboot.
+
+Validation included 512 timer cases in `tools/native/multitouch/test_parking.py`
+with the crypto environment and stock ZIP as positional argument, three
+startup checks, five release checks and forward and reverse install tests.
+After the USB update and reboot the seven served files matched. The trace
+reported bt_retry=1 at +4.40 s and one link-local connection at +13.56 s with
+no player open. These observations cannot distinguish iAP2 from a CarPlay
+Control reconnect. A powered-on phone departure and return remains untested.
+
+### Stability update on BOX_1189B, 2.9.11-oc28+ba6f4c507cc0
+
+In the previous walk-away test the Mac logged an ADB USB read failure
+55 ms before its first missing picture sample. All display sockets went
+through ADB. Repeated socket opens are browser attempts, not Bluetooth
+attempts. There is no conclusive evidence of a Wi-Fi, radio, cable or
+power fault. The adapter later booted with the 40 MHz guard set and
+reported channel 44 at 20 MHz. That measurement is for the later boot.
+
+This update preserves the guard and the original controller and radio
+policies. The gocsdk RAM copy routes a missing or empty HFP notification
+format to the same reason switch used after successful formatting.
+The switch can schedule on 8, -1 and -7, and cancels otherwise.
+The check for an active connection remains in the vendor scheduler.
+This fixes a skipped decision path. The failing run did not capture a
+reason code, so it cannot establish that this path caused the outage.
+
+Settings → Logs now includes USB device state, low memory, presence of
+a link-local IPv6 TCP connection, a display control socket and the verified
+Bluetooth patch marker. These reflect observations rather than peer
+identity or counts of radio retries. The logger samples about every three
+seconds and retains 64 changes across boots. USB configured does not prove
+the host's ADB connection is responding. A sudden loss of power can prevent
+a final sample. Compare the boot IDs and the host log before attributing
+an outage. The launcher drops the old area at startup and the display
+suppresses area reports until there is a frame size.
+
+Run in the crypto environment with the original stock archive as STOCK.
+The delta consumes the pinned local parking.zip and install-103.zip
+under build/carplay-audio. Keep them out of Git. It is not a full
+stock-to-current installer.
+
+```sh
+python -I tools/native/multitouch/stability.py --firmware "$STOCK"
+python -I tools/native/multitouch/test_stability.py "$STOCK"
+python -I tools/test_crypto_release.py --firmware "$STOCK"
+node tools/cast_device/test_live_resize.mjs --wake --logs
+```
+
+The old rejoin stage again reproduces 0239c10aee0d. The release checks,
+774 isolated Bluetooth branch cases, low memory and stop tests and both
+log formats passed. The cast launcher retries at 8/16/32/64 s and keeps
+the memory check. On the actual adapter the seven web files matched
+after reboot. The trace confirmed the RAM copy. The first size and area
+were zero, then the receiver reported 1920×1080. The live USB player
+maintained one connection across two full/side cycles, wake and Logs.
+A powered walk-away with the iPhone is still unconfirmed. To undo this
+delta install restore-stability.zip and reboot to +d54550133caa.

@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ownice T3 · Home designs</title>
+<link rel="stylesheet" href="/home.css">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#e7e9ee;color:#1c1d23;font:15px -apple-system,BlinkMacSystemFont,system-ui,sans-serif}
+main{padding:clamp(16px,2.1vw,50px);max-width:2000px;margin:auto}
+header{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:1.55vw}
+h1{font-size:clamp(25px,2.3vw,45px);font-weight:660;letter-spacing:-.045em;margin:0}
+header span{font-size:clamp(12px,1.15vw,22px);color:#666b76}
+section{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1.8vw 1.55vw}
+a{color:inherit;text-decoration:none;display:block}
+.preview{border-radius:1.25vw;aspect-ratio:16/9;overflow:hidden;box-shadow:0 3px 9px #12172b12,0 0 0 1px #00000009;background:#fff}
+iframe{border:0;width:960px;height:540px;pointer-events:none;transform-origin:left top}
+a:active .preview,a:focus-visible .preview{outline:3px solid #007aff;outline-offset:3px}
+a>span{display:flex;align-items:center;gap:.62em;font-size:clamp(14px,1.3vw,26px);font-weight:600;letter-spacing:-.02em;margin:.7em .18em 0}
+i{color:#6e7584;font-style:normal;font-size:.84em;font-variant-numeric:tabular-nums}
+a>span:after{content:"↗";margin-left:auto;color:#7f8391;font-weight:400}
+.tesla-editor{margin-top:12px;padding-top:12px}
+@media(max-width:860px){section{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}header{margin-bottom:20px}}
+@media(max-width:860px) and (min-width:541px){main{padding:12px 18px}header{margin-bottom:12px}.preview{border-radius:12px}a>span{margin-top:5px}}
+@media(max-width:540px){section{grid-template-columns:minmax(0,1fr)}header{display:block}}
+</style>
+<main><header><h1>Home screen</h1><span>Ownice T3 &nbsp; / &nbsp; Simulator</span></header><section></section></main>
+<script src="/tesla.js"></script>
+<script src="/themes.js"></script>
+<script>
+for(const [id,label] of homeThemes) {
+  const card=document.createElement("div");
+  document.querySelector("section").append(card);
+  const car=id===7?savedTeslaOptions():null;
+  const tile=previewCard(card,"a",id,label,null,car);
+  const link=()=>{tile.href="/?design="+id+(car?"&"+new URLSearchParams(car):"")};
+  link();
+  if(car) teslaEditor(card,car,link);
+}
+</script>

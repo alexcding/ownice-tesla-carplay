@@ -25,7 +25,17 @@ class Bluetooth(unittest.TestCase):
             build_patch.bt_reconnect_gate(original[:-1])
 
     def test_timer(self):
-        gate = build_patch.bt_reconnect_gate(original)
+        self.check_gate(build_patch.bt_reconnect_gate(original), {0x17714: 1})
+
+    def test_parking(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent/'native/multitouch'))
+        import parking
+        before, after = parking.gate(original)
+        self.assertEqual(before.decode(), build_patch.bt_reconnect_gate(original))
+        self.check_gate(after.decode(), {0x17714: 1, 0x10180: 14, 0x10196: 15,
+                                          0x101a8: 15, 0x101ac: 15})
+
+    def check_gate(self, gate, changes):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             binary = root / "gocsdk"
@@ -58,8 +68,10 @@ class Bluetooth(unittest.TestCase):
             (root / "ram").rmdir()
             self.assertEqual(run(gate), root / "ram")
             self.assertEqual(binary.read_bytes(), original)
-            self.assertEqual((root / "ram/gocsdk").read_bytes(),
-                             original[:0x17714] + bytes([1]) + original[0x17715:])
+            expected = bytearray(original)
+            for site, value in changes.items():
+                expected[site] = value
+            self.assertEqual((root / "ram/gocsdk").read_bytes(), expected)
 
 
 if __name__ == "__main__":

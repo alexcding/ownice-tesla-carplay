@@ -51,10 +51,6 @@ EARLY_LOAD = '''    if [ "$country_code" != CA ]; then
     elif [ "$(cat /usr/z-loader/wifi-channel)" != 44 ] ||
          [ "$(cat /usr/z-loader/wifi-channel-mode)" != 44 ]; then
         zq_seed=channel
-    elif [ -e "$zq_guard" ]; then
-        zq_seed=guard
-    elif ! mkdir "$zq_guard" || ! sync; then
-        zq_seed=storage
     elif insmod /lib/modules/5.4.61/8821cs.ko ifname=wlan0 if2name=p2p0 rtw_country_code=CA rtw_channel=44; then
         zq_seed=44
     else
@@ -72,28 +68,6 @@ AP_MODE = '''if [ "$zq_seed" = 44 ]; then
 fi
 '''
 
-# A power cycle after a failed trial must use the normal startup sequence.
-# A successful trial may be repeated. Never reconfigure the running AP.
-CONFIRM = '''    if [ "$zq_seed" = 44 ]; then
-        zq_n=0
-        while [ "$zq_n" -lt 60 ]; do
-            zq_n=$((zq_n+1))
-            zq_state=$(hostapd_cli -i wlan0 status 2>/dev/null)
-            if echo "$zq_state" | grep -q '^state=ENABLED$'; then
-                echo "$zq_state" | grep -q '^channel=44$' || break
-                echo "$zq_state" | grep -q '^secondary_channel=1$' || break
-                if hostapd_cli -i wlan0 all_sta 2>/dev/null | grep -q '\\[ASSOC\\]'; then
-                    if rmdir "$zq_guard"; then
-                        echo 'associated=1 guard=clear' >> "$zq_report"
-                        zq_capture >> "$zq_report"
-                    fi
-                    break
-                fi
-            fi
-            sleep 2
-        done
-    fi
-'''
 PRESET = '''if [ "$zq_type" = 0 ] && [ "$wifi_channel" = 44 ] && [ "$ht40_mode" = HT40+ ]; then
     iw dev wlan0 set channel 44 HT40+ >/dev/null 2>&1
     zq_preset=$?
@@ -177,8 +151,6 @@ REPORT = '''read -r zq_dhcp _ < /proc/uptime
 
 def patches(fast, ht40):
     init = 'zq_seed=stock\nzq_type=skip\nzq_preset=skip\nzq_radio_waits=0\nzq_addr_waits=0\nread -r zq_start _ < /proc/uptime\n'
-    if ht40:
-        init += 'zq_guard=/usr/z-loader/zq-boot-ht40-pending\n'
     if fast and ht40:
         init += JOIN
     result = [("track AP boot", "#!/bin/sh\n", "#!/bin/sh\n" + init + (WAIT if fast else ""), 1)]
@@ -198,6 +170,6 @@ def patches(fast, ht40):
                           ("source /etc/model", "address"), ("#start hostapd", "host"), ("#start udhcpd", "ap")]:
         result.append(("time " + label, anchor, "read -r zq_" + label + " _ < /proc/uptime\n" + anchor, 1))
     dhcp = "udhcpd /etc/udhcpd.conf\n"
-    report = REPORT + (CONFIRM if ht40 else "") + ") &\n"
+    report = REPORT + ") &\n"
     result.append(("publish boot sample", dhcp, dhcp + "zq_dhcp_rc=$?\n" + report, 1))
     return result

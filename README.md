@@ -271,7 +271,10 @@ for intentionally keeping the installed player files. Wi-Fi options are opt-in
 (`--wifi-ht40`, `--wifi-ac`, `--wifi-diag`). For fixed CA channel 44 on the
 RTL8821CS, [the stock driver startup test](docs/DEVICE_REFERENCE.md#stock-driver-startup-test-2911-oc287b1e5997a5b1)
 uses `--wifi-boot-ht40 --wifi-fast-boot` on a complete HEVC build. It requests
-40 MHz before hostapd starts and skips the initial AP shutdown. Keep these
+40 MHz before hostapd starts on every eligible boot and skips the initial AP
+shutdown. As of +28fc3ea5118c the Wi-Fi patches ignore old failure counters
+and pending markers. A failed join no longer disables the next attempt.
+Keep USB recovery available when testing. Keep these
 flags separate from the runtime width workaround and other Wi-Fi options.
 Every package is versioned plain `2.9.11-ocN`. Options are
 recorded in its `zq-build.txt`. Increment the oc number only for a release.

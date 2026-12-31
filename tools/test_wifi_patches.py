@@ -205,7 +205,7 @@ def main():
         check(f"fixed {channel}: stock config kept", f"channel={channel}\n" in text and "ssid=T3-TEST\n" in text, text)
         check(f"fixed {channel}: hostapd started once, AP enabled",
               (root / "log").read_text().count("hostapd -B") == 1 and (root / "enabled").exists())
-        check(f"fixed {channel}: boot counter set", fails_file(root) == "1", str(fails_file(root)))
+        check(f"fixed {channel}: no persistent counter", fails_file(root) is None, str(fails_file(root)))
         stop_watchers(root)
 
     for mode, channel in [("auto50", 161), ("auto24", 6), (6, 6), (165, 165), (157, 161)]:
@@ -219,21 +219,12 @@ def main():
     check("driver rejects VHT: restarted without it",
           vht_lines(root) == [] and log.count("hostapd -B") == 2 and (root / "enabled").exists(), log)
     check("driver rejects VHT: logged", "802.11ac start failed" in (root / "out").read_text())
-    check("driver rejects VHT: next boot 802.11n", fails_file(root) == "2", str(fails_file(root)))
+    check("driver rejects VHT: no persistent lockout", fails_file(root) is None, str(fails_file(root)))
     stop_watchers(root)
 
-    # Boot counter: two VHT boots without a station -> next boot 802.11n, counter reset.
-    root, _ = softap(161, 161, fails=1)
-    check("counter 1: VHT, counter 2", vht_lines(root) != [] and fails_file(root) == "2", str(fails_file(root)))
-    stop_watchers(root)
+
     root, _ = softap(161, 161, fails=2)
-    check("counter 2: 802.11n boot, counter reset", vht_lines(root) == [] and fails_file(root) is None,
-          f"{vht_lines(root)} {fails_file(root)}")
-    stop_watchers(root)
-    root, _ = softap(161, 161)
-    (root / "sta").touch()
-    check("station joins: counter cleared", wait_for(lambda: fails_file(root) is None), str(fails_file(root)))
-    check("station joins: VHT kept", vht_lines(root) != [] and (root / "vht").exists())
+    check("legacy counter ignored", vht_lines(root) != [] and fails_file(root) == "2")
     stop_watchers(root)
 
     # z-tesla switches to auto50 and picks channel 36: its enable fails with center 155.
@@ -348,7 +339,7 @@ def main():
     except ValueError:
         check("bw40 requires diag", True)
 
-    # 40 MHz fix: request after start, revert on failure, counter, channel change, no-ops.
+    # 40 MHz fix: request after start, revert on failure, channel change, no-ops.
     ht40_script = build(ht40=True)[wifi_patches.SOFTAP_PATH]
     def ht40_boot(ch, fails=None, breaks=False, sec=None, hard=False, ver="2.9.11-oc4-ht40", build=None):
         root = make_root(ht40_script, conf, ch, ch, None)
@@ -375,7 +366,7 @@ def main():
         return p.read_text().strip() if p.exists() else None
 
     root = ht40_boot(44)
-    check("ht40 ch 44: requests 44 1 1, counter cleared",
+    check("ht40 ch 44: requests 44 1 1, no counter",
           wait_for(lambda: cc_text(root) == "44 1 1" and ht40_fails(root) is None), f"{cc_text(root)} {ht40_fails(root)}")
     (root / "sec").write_text("1\n")  # the driver switched; hostapd now reports 40 MHz
     (root / "chan").write_text("161\n")  # z-tesla moves the AP; the driver reports 20 MHz again
@@ -384,42 +375,19 @@ def main():
     stop_watchers(root)
 
     root = ht40_boot(44, breaks=True)
-    check("ht40 AP breaks: reverts to 44 0 0, failure counted",
-          wait_for(lambda: cc_text(root) == "44 0 0") and ht40_fails(root) == "1"
+    check("ht40 AP breaks: reverts to 44 0 0, no lockout",
+          wait_for(lambda: cc_text(root) == "44 0 0") and ht40_fails(root) is None
           and "back to 20 MHz" in (root / "out").read_text(), f"{cc_text(root)} {ht40_fails(root)}")
     time.sleep(0.5)
     check("ht40 AP breaks: one request per channel", (root / "out").read_text().count("requesting") == 1,
           (root / "out").read_text())
     stop_watchers(root)
 
-    root = ht40_boot(44, fails=1, breaks=True)
-    check("ht40 second failed boot: counter 2", wait_for(lambda: ht40_fails(root) == "2"), str(ht40_fails(root)))
-    stop_watchers(root)
-    root = ht40_boot(44, fails=2)
-    time.sleep(0.5)
-    check("ht40 after two failed boots: turned off for this version",
-          cc_text(root) == "" and ht40_fails(root) == "off 2.9.11-oc4-ht40" and "turning it off" in (root / "out").read_text(),
-          f"{cc_text(root)} {ht40_fails(root)}")
-    stop_watchers(root)
-    root = ht40_boot(44, fails="off 2.9.11-oc4-ht40")
-    time.sleep(0.5)
-    check("ht40 off: stays off on later boots", cc_text(root) == "" and ht40_fails(root) == "off 2.9.11-oc4-ht40",
-          f"{cc_text(root)} {ht40_fails(root)}")
-    stop_watchers(root)
-    root = ht40_boot(44, fails="off 2.9.11-oc4-ht40", ver="2.9.11-oc5-ht40")
-    check("ht40 off + new version flashed: tries again",
-          wait_for(lambda: cc_text(root) == "44 1 1" and ht40_fails(root) is None), f"{cc_text(root)} {ht40_fails(root)}")
-    stop_watchers(root)
-    # Versions are plain -ocN now: the build identity (version + content hash) keys the retry.
-    root = ht40_boot(44, fails=2, ver="2.9.11-oc13", build="2.9.11-oc13+aaaaaaaaaaaa")
-    time.sleep(0.5)
-    check("ht40 two failed boots: off for this build", ht40_fails(root) == "off 2.9.11-oc13+aaaaaaaaaaaa",
-          f"{ht40_fails(root)}")
-    stop_watchers(root)
-    root = ht40_boot(44, fails="off 2.9.11-oc13+aaaaaaaaaaaa", ver="2.9.11-oc13", build="2.9.11-oc13+bbbbbbbbbbbb")
-    check("ht40 off + same version, different build flashed: tries again",
-          wait_for(lambda: cc_text(root) == "44 1 1" and ht40_fails(root) is None), f"{cc_text(root)} {ht40_fails(root)}")
-    stop_watchers(root)
+    for stale in ("2", "off 2.9.11-oc4-ht40"):
+        root = ht40_boot(44, fails=stale)
+        check("ht40 ignores old lockout " + stale, wait_for(lambda: cc_text(root) == "44 1 1")
+              and ht40_fails(root) == stale)
+        stop_watchers(root)
     root = ht40_boot(44, hard=True)
     check("ht40 AP still down after revert: re-enabled",
           wait_for(lambda: "-i wlan0 enable" in (root / "log").read_text()) and cc_text(root) == "44 0 0"

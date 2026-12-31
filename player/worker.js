@@ -38,6 +38,7 @@ const MAX_PENDING = 6; // decoded frames waiting to be shown
 // Automatic HEVC pacing
 const FRAME_MS = 1000 / 60;
 const HEVC_MAX_HOLD = 24; // includes decode time
+const TOUCH_MAX_HOLD = 8;
 const DRAG_STEP = 12;
 const HEVC_PENDING = 2; // enough to spread a three-picture burst
 
@@ -383,10 +384,33 @@ function scheduleFrame(frame, arrival) {
     // in arrival time instead of carrying the previous burst's delay.
     const step = FRAME_MS - (steadyIntervals >= 12 ? 3 : regularIntervals >= 3 ? 1 : 0);
     at = Math.min(arrival + HEVC_MAX_HOLD, lastShow + step);
-    // During a drag, trim excess delay while preserving spacing for
-    // clustered arrivals. Never pull a picture ahead of a pending one.
-    if (now < dragUntil && gap >= DRAG_STEP) {
-      at = Math.min(at, Math.max(arrival, lastShow) + DRAG_STEP);
+    if (now < dragUntil) {
+      // During input keep only the newest decoded picture for the next
+      // paint. Keep its original deadline so a burst cannot starve the
+      // display. All compressed frames still go through the decoder.
+      at = Math.min(at, arrival + TOUCH_MAX_HOLD);
+      if (gap >= DRAG_STEP) at = Math.min(at, Math.max(arrival, lastShow + DRAG_STEP));
+      if (pending.size) {
+        for (const [id, slot] of pending) {
+          if (frame.timestamp < slot.frame.timestamp) {
+            frame.close();
+            stats.dropped++;
+            return;
+          }
+          at = Math.min(at, slot.at);
+          if (pending.size === 1 && at === slot.at && at - now >= 2 && !decoder?.decodeQueueSize) {
+            slot.frame.close();
+            slot.frame = frame;
+            slot.since = now;
+            stats.dropped++;
+            return;
+          }
+          clearTimeout(id);
+          pending.delete(id);
+          slot.frame.close();
+          stats.dropped++;
+        }
+      }
     }
     if (at - now < 2 || decoder?.decodeQueueSize) at = now;
   } else {
@@ -405,7 +429,7 @@ function scheduleFrame(frame, arrival) {
   if (pending.size >= (hevc ? HEVC_PENDING : MAX_PENDING)) showPendingThrough(pending.keys().next().value);
   lastShow = at;
   const timer = setTimeout(() => showPendingThrough(timer), at - now);
-  pending.set(timer, {frame, since: now});
+  pending.set(timer, {frame, since: now, at});
 }
 
 function onDecoded(frame) {
@@ -885,6 +909,7 @@ self.addEventListener("message", ({data: msg}) => {
     case "Data":
       handleData(msg.data);
       break;
+    case "Touch":
     case "Drag":
       // Cover the final motion coming back from the phone. Expire
       // automatically even if pointer capture or the page disappears.

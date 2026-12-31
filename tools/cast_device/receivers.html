@@ -1,0 +1,42 @@
+        <h3>Wireless projection</h3>
+        <div class="group">
+          <div>Adapter<span id="box-name"></span></div>
+          <div>Active<span id="current-service"></span></div>
+          <label id="carplay-audio-row" hidden>CarPlay audio
+            <select id="carplay-audio" aria-describedby="carplay-audio-help">
+              <option value="receiver">Receiver</option>
+              <option value="phone">Phone / Bluetooth</option>
+            </select>
+          </label>
+          <div>Audio bitrate<span id="audio-bitrate">Idle</span></div>
+        </div>
+        <p id="carplay-audio-help" hidden></p>
+        <p id="audio-input-info" hidden></p>
+        <p id="audio-output-info" hidden></p>
+        <section id="cast-settings">
+        <h3>Video casting</h3>
+        <div class="group">
+          <label id="receiver-picker" hidden>Cast service
+            <select id="service" aria-label="Cast" aria-describedby="cast-status">
+              <option value="off">Cast off</option>
+              <option value="auto" disabled hidden>Automatic</option>
+              <option value="miracast" disabled>Miracast</option>
+              <option value="cast" disabled>Cast V2</option>
+              <option value="youtube" disabled hidden>YouTube</option>
+              <option value="dlna" disabled>Bilibili · DLNA</option>
+            </select>
+          </label>
+          <div>Last video<span id="cast-resolution">No video yet</span></div>
+          <button id="cast-connect" type="button">Connect local receiver</button>
+        </div>
+        <p id="cast-status" role="status">Bilibili · DLNA and Cast V2 are offline. Start the receiver on the adapter, then check again.</p>
+        <p id="cast-error" role="status" hidden></p>
+        <details id="cast-seeks">
+          <summary>Last cast seeks</summary>
+          <small>Seconds before → requested → reached · next video frame</small>
+          <p style="white-space:pre-line;font-variant-numeric:tabular-nums">No seeks received during playback yet.</p>
+        </details>
+        </section>
+        <small>Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI)</small>
+        <p>Switching to AirPlay stops network casting and may reconnect Wi-Fi.</p>
+      </section>

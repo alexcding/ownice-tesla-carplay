@@ -294,10 +294,11 @@ console.log("Compressed cleanup retains focus; JPEG and explicit focus controls 
     assert.deepEqual(sent, [[22,340,1]]);
     fire("pointermove", {clientX:21.1}); // same phone pixel
     const move = support === "raw" ? "pointerrawupdate" : "pointermove";
-    const hints = [];
+    const hints = [], touches = [];
     let onNote;
     const worker = {zqGeneration:3,addEventListener(_,fn){onNote=fn;},postMessage(m){
       if (m.id === "Drag") hints.push([sent.length,m.generation,m.early]);
+      if (m.id === "Touch") touches.push([sent.length,m.generation]);
     }};
     ctx.__zq.videoSocket("wss://box:5002/",worker);
     const wake=ctx.__zq.wake;
@@ -314,10 +315,16 @@ console.log("Compressed cleanup retains focus; JPEG and explicit focus controls 
     fire("lostpointercapture");
     assert.deepEqual(sent.splice(0), [[22,340,1],[44,340,1],[84,340,1],[84,340,0]]);
     assert.deepEqual(hints,[]);
+    assert.deepEqual(touches.splice(0),[[4,3]]);
+    fire("pointerdown");
+    fire("pointerup");
+    assert.deepEqual(touches.splice(0),[[1,3],[2,3]]);
+    assert.deepEqual(sent.splice(0),[[22,340,1],[22,340,0]]);
     fire("pointerdown");
     for (const [i,t] of [80,81,199,201,225,281].entries()) fire(move,{clientX:32+i,timeStamp:t});
     fire("pointerup",{clientX:49,timeStamp:500});
     assert.deepEqual(hints,[[3,3,true],[5,3,false],[7,3,false]]);
+    assert.deepEqual(touches,[[1,3],[9,3]]);
     assert.equal(sent.splice(0).length,9);
     ctx.__zq.workerGone(worker);
     for (const type of ["pointercancel","lostpointercapture","blur","pagehide","visibilitychange"]) {

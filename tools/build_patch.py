@@ -309,6 +309,8 @@ def main():
                     help="pinned OpenSSL sources for HEVC builds (default: verified download/cache in build/crypto-source)")
     ap.add_argument("--native-video-diag", action="store_true",
                     help="with --native-hevc, expose temporary native video checkpoints and in-band converter reports")
+    ap.add_argument("--carplay-audio", action="store_true",
+                    help="experimental paired CarPlay audio selection and cast.html on the pinned oc28 receiver")
     ap.add_argument("--native-view-areas", action="store_true",
                     help="CarPlay fast view switching at 1080p, 1296p or 1440p and a 60 fps boot target")
     ap.add_argument("--trace-startup", action="store_true",
@@ -339,6 +341,8 @@ def main():
     args = ap.parse_args()
     if args.arm_poly1305 is None:
         args.arm_poly1305 = args.native_view_areas
+    if args.carplay_audio and not (args.native_view_areas and args.arm_poly1305):
+        ap.error("--carplay-audio requires the paired native view-area and ARM Poly1305 build")
     if args.arm_poly1305 and not args.native_view_areas:
         ap.error("--arm-poly1305 requires --native-view-areas")
     if args.trace_controller and not (args.fast_wifi_info and args.native_video_diag):
@@ -426,7 +430,7 @@ def main():
         if args.native_view_areas:
             scripts[launcher] = player_patches.apply(scripts[launcher], [
                 ("clear the previous display report before receiver startup", "# HEVC startup policy",
-                 "# HEVC startup policy\nrm -f /usr/z-loader/zjinnova/web/zq-video-size.txt", 1),
+                 "# HEVC startup policy\nrm -f /usr/z-loader/zjinnova/web/zq-video-size.txt /usr/z-loader/zjinnova/web/zq-video-area.txt", 1),
             ])
     if args.tls_chacha:
         files[tls_patches.CONF_PATH] = tls_patches.CONF
@@ -514,6 +518,12 @@ def main():
                                                  deployment_validated=False, chacha20=crypto_report,
                                                  poly1305=poly_report, patched_sha256=poly_report["patched_sha256"])
                         report['hevc_only_sha256'] = report['patched_sha256']
+                        if args.carplay_audio:
+                            from carplay_audio import patch_receiver
+                            report['audio_input_sha256'] = hashlib.sha256(content).hexdigest()
+                            content = patch_receiver(content)
+                            report['carplay_audio'] = 'forward phone preference (experimental)'
+                            report['deployment_validated'] = False
                         report['patched_sha256'] = hashlib.sha256(content).hexdigest()
                         report['crypto_neon'] = crypto_report
                         entries[f"{NATIVE_META}/crypto-build.json"] = (json.dumps(crypto_report, indent=2)+'\n', 0o644)
@@ -533,6 +543,12 @@ def main():
         # update.sh is the vendor's own installer (`cp ./* / -fr`); keep it executable.
         entries[UPDATE_SH_PATH] = (base.read(UPDATE_SH_PATH), 0o755)
 
+    if args.carplay_audio:
+        from cast_device.build import render
+        from cast_device.routes import ENTRY
+        entries[INDEX_PATH] = entries[PLAYER_PATH] = (ENTRY, 0o644)
+        for name, body in render(base, carplay_audio=True).items():
+            entries[f"{WEB}/{name}"] = (body, 0o644)
     if args.native_only:
         allowed = set(natives) | {UPDATE_SH_PATH, WEBVERSION_PATH, BUILD_ID_PATH, BUILD_INFO_PATH,
                                   f"{NATIVE_META}/hevc-build.json",
@@ -562,6 +578,10 @@ def build_identity(version, entries, options):
 
 def write_zip(out, version, entries, options=""):
     entries = {**entries, **build_identity(version, entries, options)}
+    if 'carplay-audio' in options.split(','):
+        # Integrated Home and receiver share the same content identity.
+        ident = entries[BUILD_ID_PATH][0]
+        entries[f"{WEB}/cast-build.txt"] = (ident + "base " + ident, 0o644)
 
     def entry(name, mode):
         info = zipfile.ZipInfo(name)

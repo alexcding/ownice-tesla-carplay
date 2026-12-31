@@ -155,6 +155,34 @@ nothing and took down the server that answered it, port 80 once and port 443 onc
 - The hotspot client `wlan1` is a **separate RTL8189ES** (2.4 GHz; `8189es.ko` claims SDIO id 8179, the AP driver
   claims C821/B821/C80C/8733), so its connection on channel 6 and its scans every ~6.5 s do not move the AP radio.
 
+### Repeatable Wi-Fi startup on BOX_1189B (+28fc3ea5118c)
+
+On a fixed CA channel 44 configuration, both S41zq-wifi and wlan-softap.sh
+ignore the historical pending directory. Neither script creates a marker,
+syncs flash for a trial, or polls for two minutes waiting for a client.
+Each eligible boot requests HT40+ once before starting hostapd. An idle boot
+or interrupted startup no longer disables this on later boots. The radio
+can still operate at 20 MHz. Check the last measured width in zq-wifi-boot.txt.
+The separate opt-in runtime HT40 and VHT patches also ignore their old
+counters. They retain same-boot recovery after an unsuccessful request.
+
+Build the USB delta from the pinned stability package and local baseline
+using `python3 -I tools/native/multitouch/wifi_startup.py --firmware <stock.zip>`.
+Rollback from this update is `restore-wifi-startup.zip` followed by a reboot.
+The old marker remains inert under the new scripts, preserving the previous
+fallback state if the old scripts are restored. Do not rely on power cycling
+to turn off the new preset. Keep USB recovery available.
+
+Two USB-requested reboots on BOX_1189B showed early startup, type_rc=0,
+preset_rc=0 and 40 MHz at both 5 and 20 seconds. AP enable times were
+3.91 and 3.88 seconds. The iPhone supplied live 1920×1080 CarPlay on
+both boots. Mac Chrome with `test_live_resize.mjs --wifi --wake --logs`
+passed over the AP on the first boot. The Mac join command initially
+reported -3900 but the adapter address and boot ID matched. All 70 pings
+returned (14.4 ms mean, 92.8 ms maximum). Both boots reported gocsdk
+running without the serial-ready indicator. A known phone connected,
+but fresh pairing and a powered walk-away were not tested.
+
 ### Stock driver startup test (2.9.11-oc28+7b1e5997a5b1)
 
 The combined test uses the same receiver and browser as +c9b48293a9d9. The
@@ -190,7 +218,7 @@ The first sample can precede AP readiness or miss a brief transition.
 Verifying the very first beacon requires an independent radio capture.
 An old report may survive rollback.
 
-The preset is guarded by `/usr/z-loader/zq-boot-ht40-pending`. Only
+On this older build the preset was guarded by `/usr/z-loader/zq-boot-ht40-pending`. Only
 an enabled 44+ AP with a station associated during the two-minute check
 clears the guard. The check starts after the third sample and stops on an
 enabled AP with the wrong channel or offset. Otherwise the marker persists

@@ -1,0 +1,16 @@
+--- recover_home.js
++++ recover_home.js
+@@ -3,5 +3,5 @@
+ function refreshSound(){
+   const w=frame.contentWindow,health=w?.carAudioHealth?.();
+-  const show=!!health?.live && !casting();
++  const show=!!health?.live && !music.active && !casting() && carAudio.value==="receiver";
+   $("#ac-sound-actions").hidden=soundState.hidden=!show;
+   if(!show)return;
+@@ -17,5 +17,5 @@
+ }
+ restoreSound.onclick=event=>{
+-  if(!event.isTrusted || restoreSound.disabled || casting())return;
++  if(!event.isTrusted || restoreSound.disabled || music.active || casting())return;
+   if(frame.contentWindow?.reconnectCarAudio?.()){
+     retryUntil=performance.now()+2500;

@@ -1,0 +1,71 @@
+--- reader.js
++++ reader.js
+@@ -3,7 +3,6 @@
+ // music changes rate. Only infer a change for the two measured burst patterns.
+ function createMusicFormat(){
+-  let rate,bits,origin,valid,last,start,count,blocks,repeats,first,framed;
++  let rate,bits,origin,valid,last,start,count,blocks,repeats,first;
+   function reset(){
+-    framed=false;
+     rate=44100;bits=16;origin="requested";valid=true;
+     last=undefined;count=blocks=repeats=0;
+@@ -14,7 +13,5 @@
+     // An incomplete update must not overwrite a negotiated format.
+     if(!sample || !channels || !depth)return;
+-    const wasFramed=framed;
+     reset();
+-    framed=wasFramed;
+     valid=channels===2 && (depth===16 || depth===24) &&
+       (sample===44100 || sample===48000);
+@@ -50,12 +47,7 @@
+   }
+   function accepts(size){
+-    // The vendor can report the CP51 envelope (24-bit stereo) only once
+-    // per socket. The legacy stream resumes with 1,024 S16LE pairs and
+-    // no new AUDIO_INFO. Restore its own clock even after an idle gap.
+-    if(framed && valid && size===4096 && bits===24)reset();
+-    if(valid && size===1024*2*(bits/8))framed=false;
+     return valid && size===1024*2*(bits/8);
+   }
+-  return {report,observe,reset,accepts,noteFramed(){framed=true},get valid(){return valid},get bits(){return bits},get origin(){return origin}};
++  return {report,observe,reset,accepts,get valid(){return valid},get bits(){return bits},get origin(){return origin}};
+ }
+ 
+@@ -146,9 +138,9 @@
+   function reset(){
+     const old=decoder;
+-    decoder=null;samples=pending=0;failed=false;
++    decoder=null;samples=pending=0;
+     if(old && old.state!=="closed")old.close();
+   }
+   function fail(){
+-    reset();failed=true;
++    failed=true;reset();
+   }
+   function push(bytes){
+@@ -254,9 +246,7 @@
+     if(!selected())return false;
+     const frame=readCar51(data);
+-    if(frame)format.noteFramed();
+-    else{
+-      // Check the tag before using length to infer a legacy PCM packet.
+-      if(data.byteLength>=4 && new DataView(data).getUint32(0)===0x43503531)return true;
+-      if(!format.accepts(data.byteLength))return false;
++    if(!frame && !format.accepts(data.byteLength)){
++      // Never feed a malformed compressed packet to the stock PCM reader.
++      return data.byteLength>=4 && new DataView(data).getUint32(0)===0x43503531;
+     }
+     const stamp=performance.now();
+@@ -264,5 +254,5 @@
+     stats.sourceRate=rate;stats.origin=frame?"reported":format.origin;
+     stats.bits=frame?frame.bits:format.bits;stats.channels=frame?frame.channels:2;
+-    stats.codec=frame?.aac?(aac.failed?"AAC unavailable":"AAC-LC"):"PCM";
++    stats.codec=frame?.aac?(aac.failed?"PCM pending":"AAC-LC"):"PCM";
+     // A single idle timer per stream avoids allocating a fresh timer
+     // on each 21 ms packet during continuous playback.
+@@ -293,5 +283,4 @@
+     if(frame?.aac){
+       aac.push(frame.aac);
+-      stats.codec=aac.failed?"AAC unavailable":"AAC-LC";
+       return true;
+     }

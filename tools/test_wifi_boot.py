@@ -102,17 +102,19 @@ if [ "$4" = channel ]; then [ ! -f "$R/no-preset" ]; exit $?; fi
         self.assertNotIn("iw dev wlan0 set channel", log)
         self.assertEqual(log.count("hostapd -B"), 1)
 
-    def test_next_boot_guard(self):
-        for success in (False, True):
+    def test_no_persistent_lockout(self):
+        for stale in (False, True):
             root = self.setup_root()
-            if success:
-                (root / "sec").write_text("1\n")
-                (root / "sta").touch()
-            self.execute(root)
-            self.assertEqual("associated=1 guard=clear" in self.report(root), success)
-            self.assertEqual((root / "usr/z-loader/zq-boot-ht40-pending").exists(), not success)
-            (root / "log").write_text("")
-            self.assertEqual("rtw_channel=44" in self.execute(root), success)
+            marker = root / "usr/z-loader/zq-boot-ht40-pending"
+            if stale:
+                marker.mkdir()
+            for _ in range(2):
+                (root / "log").write_text("")
+                log = self.execute(root)
+                self.assertIn("rtw_channel=44", log)
+                self.assertEqual(log.count("iw dev wlan0 set channel 44 HT40+"), 1)
+                self.assertNotIn("all_sta", log)
+                self.assertEqual(marker.exists(), stale)
 
     def test_skip(self):
         for path, value in [('country','US'),('wifi-channel','36'),('wifi-channel-mode','auto50')]:
@@ -130,17 +132,8 @@ if [ "$4" = channel ]; then [ ! -f "$R/no-preset" ]; exit $?; fi
         self.assertIn("iw dev wlan0 set channel 44 HT40+", log)
         self.assertNotIn("wlan0 disable", log)
         self.assertTrue((root / "enabled").exists())
-        # Our simulated adapter stays at 20 MHz. A power cycle must
-        # restore the original behavior, including its initial disable.
-        (root / "log").write_text("")
-        log = self.execute(root)
-        self.assertIn("seed=guard", self.report(root))
-        self.assertNotIn("iw dev wlan0 set", log)
-        self.assertIn("wlan0 disable", log)
 
-    def test_cold_boot_delayed_wifi_join(self):
-        # A powered-off, already configured box. Association happens after
-        # DHCP has started and the first station poll has returned empty.
+    def test_cold_boot_without_clients(self):
         root = self.setup_root()
         (root / "usr/z-loader/first_boot").write_text("0\n")
         (root / "sec").write_text("1\n")
@@ -149,24 +142,11 @@ if [ "$4" = channel ]; then [ ! -f "$R/no-preset" ]; exit $?; fi
 echo dhcp-ready >> "$R/log"
 touch "$R/dhcp"
 ''')
-        (root / "bin/hostapd_cli").write_text('''#!/bin/sh
-if [ "$3" = all_sta ] && [ -f "$R/dhcp" ] && [ -f "$R/enabled" ]; then
-    if [ -f "$R/no-clients" ] && [ -d "$R/usr/z-loader/zq-boot-ht40-pending" ]; then
-        touch "$R/sta"
-        echo wifi-joined >> "$R/log"
-    else
-        touch "$R/no-clients"
-    fi
-fi
-''' + mock.HOSTAPD_CLI)
         log = self.execute(root)
         self.assertEqual(log.count("hostapd -B"), 1)
         self.assertNotIn("wlan0 disable", log)
         self.assertLess(log.index("hostapd -B"), log.index("dhcp-ready"))
-        self.assertLess(log.index("dhcp-ready"), log.index("wifi-joined"))
-        self.assertEqual(log.count("hostapd_cli -i wlan0 all_sta"), 2)
         self.assertIn("dhcp_rc=0", self.report(root))
-        self.assertIn("associated=1 guard=clear", self.report(root))
         self.assertFalse((root / "usr/z-loader/zq-boot-ht40-pending").exists())
         self.assertTrue((root / "enabled").exists())
 
@@ -202,6 +182,7 @@ fi
         for paired in (True, False):
             root = self.setup_root(ht40=paired)
             (root / "usr/z-loader/zj_hardware").write_text("BOX_1189B\n")
+            (root / "usr/z-loader/zq-boot-ht40-pending").mkdir()
             launcher = wifi_boot.early_launcher()
             for prefix in mock.PREFIXES:
                 launcher = launcher.replace(prefix, str(root) + prefix)

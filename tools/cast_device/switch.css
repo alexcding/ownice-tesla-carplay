@@ -1,0 +1,75 @@
+main{--inset:clamp(15px,3vw,36px);--top:clamp(15px,3vh,32px)}
+#receiver-switch,#gear{z-index:3}
+#receiver-switch{
+ position:absolute;top:var(--top);height:48px;padding:2px;border-radius:26px;
+ background:linear-gradient(140deg,#ffffffec,#f7faffaf 70%,#ffffffcc);
+ backdrop-filter:blur(12px) saturate(155%);
+ box-shadow:var(--glass-edge),0 2px 4px #15244312,0 6px 19px #1d2c4712;
+}
+#receiver-switch{left:var(--inset);display:grid;grid-template-columns:1fr 1fr;width:224px;isolation:isolate}
+#return-carplay{
+ position:absolute;z-index:3;top:var(--top);left:50%;transform:translateX(-50%);
+ display:flex;align-items:center;justify-content:center;gap:8px;height:48px;
+ white-space:nowrap;padding:0 19px;border-radius:26px;color:#0064cc;
+ font-size:16px;font-weight:600;letter-spacing:-.02em;touch-action:manipulation;
+ background:linear-gradient(140deg,#fff,#f7faffda);backdrop-filter:blur(12px);
+ box-shadow:var(--glass-edge),0 3px 15px #14294526;
+}
+@media(max-width:760px),(max-height:440px){
+ #return-carplay{top:auto;bottom:max(16px,env(safe-area-inset-bottom))}
+}
+#receiver-switch::before{
+ content:"";position:absolute;z-index:-1;inset:3px auto 3px 3px;
+ width:calc(50% - 3px);border-radius:24px;background:#fff;
+ box-shadow:0 1px 5px #11254429,inset 0 1px 1px #fff;
+}
+#receiver-switch[data-active="airPlay"]::before{transform:translateX(100%)}
+#receiver-switch:not([data-active])::before{display:none}
+#receiver-switch button{
+ min-height:44px;touch-action:manipulation;border-radius:24px;
+ color:#262931;font-size:16px;font-weight:520;letter-spacing:-.02em;
+}
+#receiver-switch button[aria-pressed=true]{font-weight:620;color:#0064cc}
+#receiver-switch button:focus-visible,#service:focus-visible{outline:2px solid #007aff;outline-offset:-2px}
+@media(prefers-reduced-motion:no-preference){
+ #receiver-switch::before{transition:transform 180ms ease-out}
+}
+@media(max-width:510px){
+ #receiver-switch{width:174px}
+ #receiver-switch button{font-size:14px}
+}
+#cast-close{
+ position:absolute;z-index:3;width:54px;height:54px;
+ left:max(8px,env(safe-area-inset-left),calc(var(--home-x,0px) - 27px));
+ bottom:max(8px,env(safe-area-inset-bottom),calc(var(--home-y,0px) - 27px));
+ display:grid;place-items:center;border-radius:50%;touch-action:manipulation;
+ background:linear-gradient(140deg,#fffffff5,#f7faffbc);color:#191c22;
+ backdrop-filter:blur(12px) saturate(155%);box-shadow:var(--glass-edge),0 3px 16px #0003;
+}
+#cast-close svg{width:26px;height:26px;stroke-width:2.2}
+#cast-sound{
+ position:absolute;top:var(--top);left:50%;transform:translateX(-50%);
+ min-height:44px;padding:0 18px;border-radius:24px;white-space:nowrap;
+ background:#fffffff0;color:#191c22;box-shadow:var(--glass-edge),0 3px 16px #0003;
+ font-size:16px;font-weight:540;touch-action:manipulation;
+}
+@media(prefers-reduced-motion:no-preference){
+ :is(#receiver-switch,#gear,#cast-close).video-control{
+   transition:opacity 160ms ease,display 160ms allow-discrete;
+ }
+ .video-control[hidden]{opacity:0;pointer-events:none}
+ @starting-style{.video-control:not([hidden]){opacity:0}}
+}
+#yt-panel{position:absolute;inset:0;z-index:2;display:grid;place-items:center;background:#1a2e4c33;padding:calc(var(--top) + 62px) 10px 10px}
+#yt-panel[hidden],.yt-card[hidden]{display:none}
+.yt-card{width:min(440px,90vw);text-align:center;font-size:18px;line-height:1.4;border-radius:32px;background:linear-gradient(135deg,#fffe,#f5faffcf);backdrop-filter:blur(18px);color:#121923;padding:26px;box-shadow:var(--glass-edge),0 8px 34px #1729412b}
+.yt-code{font-size:clamp(24px,4vw,36px);font-weight:600;letter-spacing:.015em;font-variant-numeric:tabular-nums;margin:10px 0}
+.yt-help{color:#37465a;font-size:16px}
+#yt-panel:has(iframe){background:#101216}
+#yt-panel iframe{pointer-events:none;touch-action:none;position:static;width:100%;height:100%;border:0}
+@media(max-width:382px){#yt-panel{padding-top:calc(var(--top) + 116px)}}
+
+/* Give YouTube the entire viewport while playing. Pausing restores the
+   receiver picker outside the video, leaving playback control on the phone. */
+#yt-panel.playing{padding:0;grid-template:100% / 100%}
+#audio-bitrate{font-variant-numeric:tabular-nums;white-space:nowrap}

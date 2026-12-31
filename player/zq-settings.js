@@ -42,6 +42,8 @@
     // The geometric mean is where both rectangles fill equal viewport area.
     const ratio = w/h, middle = this.wide.w/this.wide.h;
     if (ratio >= Math.sqrt(middle * this.w/this.h)) return 0;
+    // Preserve the full grid height in the default Tesla side window.
+    if (this.key === "auto" && ratio <= 4/3) return 1;
     return ratio < Math.sqrt(middle * this.side/this.h) ? 1 : 2;
   }
   for (const profile of DISPLAYS) profile.area = closestArea;
@@ -273,6 +275,14 @@
     touchStats.delay += Math.max(0, performance.now() - e.timeStamp);
   }
 
+  // Send input first. A tap can finish before the first move hint, and
+  // the phone may not animate a button until the finger lifts.
+  function hintTouch() {
+    if (NATIVE_HEVC && videoWorker) {
+      videoWorker.postMessage({id:"Touch", generation:videoWorker.zqGeneration ?? 0});
+    }
+  }
+
   function onPointerDown(e) {
     const start = performance.now();
     const t = e.target;
@@ -284,6 +294,7 @@
     const {x, y} = mapTouch(e.clientX, e.clientY);
     gesture = {id: e.pointerId, x, y, raw: false, started: e.timeStamp, nextHint: e.timeStamp + 80};
     touchSend(x, y, true);
+    hintTouch();
     // Keep releases outside the picture. Window listeners still work if the
     // pointer has already gone up by the time capture is requested.
     try { t.setPointerCapture(e.pointerId); } catch {}
@@ -323,6 +334,7 @@
     const {x, y} = gesture;
     gesture = null;
     touchSend(x, y, false);
+    hintTouch();
   }
 
   function onPointerEnd(e) {

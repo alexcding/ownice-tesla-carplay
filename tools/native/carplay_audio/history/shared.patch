@@ -1,0 +1,65 @@
+--- reader.js
++++ reader.js
+@@ -184,6 +184,26 @@
+   return {reset,push,get failed(){return failed}};
+ }
+ 
++// Meter scheduled samples after any surround fold-down. Keep only levels.
++function createCarMeter(){
++  let peak=0,start=0,last=-Infinity;
++  return {
++    clear(){peak=0;last=-Infinity},
++    add(pcm,now){
++      if(now-start>=500 || now-last>500){peak=0;start=now}
++      last=now;
++      for(let c=0;c<pcm.numberOfChannels;c++){
++        const plane=pcm.getChannelData(c);
++        for(let i=0;i<plane.length;i++)peak=Math.max(peak,Math.abs(plane[i]));
++      }
++    },
++    read(now){
++      if(now-last>1200)return null;
++      return peak===0?-200:Math.max(-199,Math.round(20*Math.log10(peak)));
++    }
++  };
++}
++
+ // CPNA carries alternate CarPlay audio independently of buffered media.
+ // Duplicate mono to both front channels, even on a discrete 5.1 output.
+ function readGuidance(data,ctx){
+@@ -215,7 +235,9 @@
+       maxChannels:ctx.destination.maxChannelCount};
+     window.dispatchEvent(new Event("car-audio-output"));
+   }
+-  const stats={frames:0,underruns:0,resets:0,leadMs:0,maxLeadMs:0,gapMs:0};
++  const meter=createCarMeter();
++  const stats={frames:0,underruns:0,resets:0,leadMs:0,maxLeadMs:0,gapMs:0,
++    get peakDb(){return meter.read(performance.now())}};
+   const nodes=new Set(),guides=new Set();
+   let guideNext=0;
+   function clearGuidance(){
+@@ -241,6 +263,7 @@
+     node.onended=()=>{guides.delete(node);node.disconnect()};
+     guideNext=Math.max(guideNext,now+.025);
+     node.start(guideNext);guideNext+=pcm.duration;
++    meter.add(pcm,performance.now());
+     stats.guideRate=pcm.sampleRate;
+     stats.guidePackets=(stats.guidePackets||0)+1;
+   }
+@@ -282,7 +305,7 @@
+   owner?.addEventListener("click",activate,true);
+   function clear(){
+     for(const n of nodes){n.onended=null;n.stop();n.disconnect()}
+-    nodes.clear();next=0;lead.reset();
++    nodes.clear();next=0;lead.reset();meter.clear();
+   }
+   function stop(resetFormat=true,keepRunning=false){
+     aac.reset();
+@@ -380,6 +403,7 @@
+     nodes.add(node);
+     node.onended=()=>{nodes.delete(node);node.disconnect()};
+     node.start(next);next+=pcm.duration;
++    meter.add(pcm,performance.now());
+     stats.frames++;
+     stats.leadMs=Math.round((next-now)*1000);
+     stats.maxLeadMs=Math.max(stats.maxLeadMs,stats.leadMs);

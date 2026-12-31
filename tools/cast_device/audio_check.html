@@ -1,0 +1,88 @@
+        <details id="audio-check">
+          <summary>Audio diagnostics <span>24-bit</span></summary>
+          <div class="group">
+            <div id="ac-output">Browser output</div>
+            <div id="ac-saved" role="status">Checking adapter log…</div>
+            <button type="button" id="ac-backup-toggle" aria-expanded="false" aria-controls="ac-backup">Saved test results</button>
+            <pre hidden id="ac-backup"></pre>
+            <button type="button" id="ac-log-toggle" aria-expanded="false" aria-controls="ac-log">Recent activity</button>
+            <div hidden id="ac-log"><pre id="ac-events"></pre>
+              <button type="button" id="ac-clear">Clear activity</button>
+            </div>
+          </div>
+          <p id="ac-note"></p>
+          <div class="group">
+            <button type="button" id="ac-outputs">Check Chrome 5.1 &amp; 7.1 output</button>
+            <div id="ac-options" hidden>
+              <label>Output <select id="ac-sink" aria-label="Output"></select></label>
+              <label>Mode <select id="ac-mode" aria-label="Audio mode">
+                <option value="interactive">Interactive</option>
+                <option value="balanced">Balanced</option>
+                <option value="playback">Playback</option>
+                <option value="all" selected>All modes</option>
+              </select></label>
+              <button type="button" id="ac-probe">Test selected output again</button>
+              <p id="ac-limit" role="status"></p>
+              <p>Chrome flags are controlled by the browser. This test requests 6 and 8 channels on Web Audio. Direct media playback uses a separate path.</p>
+            </div>
+          </div>
+          <p>Park and pause music first. Each silent check uses one temporary output. CarPlay settings stay the same.</p>
+          <div class="group" id="ac-direct">
+            <button type="button" id="ac-media" aria-expanded="false" aria-controls="ac-player">Direct media tests</button>
+            <div id="ac-player" hidden>
+              <div id="ac-widths" role="group" aria-label="Source channels">
+                <button type="button" data-width="2" aria-pressed="false">Stereo</button>
+                <button type="button" data-width="6" aria-pressed="true">5.1</button>
+                <button type="button" data-width="8" aria-pressed="false">7.1</button>
+              </div>
+              <p>24-bit · 48 kHz · Default output. Park, pause music and lower the volume. Playback tests send one quiet pulse per channel. Worklet checks internal channels silently.</p>
+              <div id="ac-paths" class="group">
+                <button type="button" data-path="wav">Play WAV</button>
+                <button type="button" data-path="flac">Play FLAC</button>
+                <button type="button" data-path="mp4">Play FLAC in MP4</button>
+                <button type="button" data-path="mse">Stream FLAC via MSE</button>
+                <button type="button" data-path="bridge">MediaStream</button>
+                <button type="button" data-path="worklet">Worklet · silent</button>
+              </div>
+              <div id="ac-live" role="status">Choose a playback path.</div>
+              <p id="ac-support"></p>
+              <p>Listen for separate rear positions. Playback alone cannot confirm surround sound.</p>
+              <div id="ac-verdict" hidden>
+                <p>What did you hear?</p>
+                <button type="button">Separate</button><button type="button">Mixed</button><button type="button">Missing</button>
+              </div>
+              <pre id="ac-history"></pre>
+              <button type="button" id="ac-codecs">Check audio &amp; surround</button>
+              <div id="ac-codec-results" hidden>
+                <p id="ac-destination"></p>
+                <p id="ac-codec-note"></p>
+                <table aria-label="Reported codec support"><thead><tr><th>Codec</th><th>HTML</th><th>MSE</th><th>Decode</th></tr></thead>
+                <tbody id="ac-codec-table"></tbody></table>
+                <p>Browser estimates only. A positive result cannot confirm Atmos or discrete speaker routing.</p>
+              </div>
+            </div>
+          </div>
+          <div class="group">
+            <button type="button" id="ac-run" aria-expanded="false" aria-controls="ac-results">24-bit format tests</button>
+          </div>
+          <p id="ac-status" role="status">Select a rate, then tap one cell to test it silently.</p>
+          <div id="ac-results" hidden>
+            <div id="ac-rates" role="group" aria-label="Sample rate">
+              <button type="button" data-rate="44100">44.1 kHz</button>
+              <button type="button" data-rate="48000" aria-pressed="true">48 kHz</button>
+              <button type="button" data-rate="96000">96 kHz</button>
+            </div>
+            <table aria-label="24-bit decode results">
+              <thead><tr><th>Format</th><th colspan="2">Streaming</th><th colspan="2">File</th></tr>
+                <tr><th></th><th>2 ch</th><th>5.1</th><th>2 ch</th><th>5.1</th></tr></thead>
+              <tbody id="ac-rows"></tbody>
+            </table>
+            <p id="ac-summary"></p>
+            <p>Streaming checks compressed formats via WebCodecs. Use WAV for PCM. File uses Web Audio with WAV, FLAC or M4A. 24-bit means an exact sample match. Changed means the samples differed. No means unavailable here.</p>
+
+          </div>
+          <div class="group">
+            <button type="button" id="ac-speakers">Web Audio tone sweep</button>
+          </div>
+          <p id="ac-position" role="status">While parked, pause music and lower the volume first. Tap again to stop the quiet pulses.</p>
+        </details>

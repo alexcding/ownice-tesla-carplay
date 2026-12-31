@@ -1,0 +1,90 @@
+--- reader.js
++++ reader.js
+@@ -53,11 +53,6 @@
+     // per socket. The legacy stream resumes with 1,024 S16LE pairs and
+     // no new AUDIO_INFO. Restore its own clock even after an idle gap.
+-    // Control and audio use separate sockets. A late CP51 AUDIO_INFO can
+-    // arrive AFTER the first untagged burst. Keep the envelope hint until
+-    // actual packed S24 arrives or this socket closes.
+-    if(framed && valid && size===4096 && bits===24){
+-      reset();framed=true;
+-    }
+-    if(valid && bits===24 && size===6144)framed=false;
++    if(framed && valid && size===4096 && bits===24)reset();
++    if(valid && size===1024*2*(bits/8))framed=false;
+     return valid && size===1024*2*(bits/8);
+   }
+@@ -185,24 +180,4 @@
+ }
+ 
+-// Meter scheduled samples after any surround fold-down. Keep only levels.
+-function createCarMeter(){
+-  let peak=0,start=0,last=-Infinity;
+-  return {
+-    clear(){peak=0;last=-Infinity},
+-    add(pcm,now){
+-      if(now-start>=500 || now-last>500){peak=0;start=now}
+-      last=now;
+-      for(let c=0;c<pcm.numberOfChannels;c++){
+-        const plane=pcm.getChannelData(c);
+-        for(let i=0;i<plane.length;i++)peak=Math.max(peak,Math.abs(plane[i]));
+-      }
+-    },
+-    read(now){
+-      if(now-last>1200)return null;
+-      return peak===0?-200:Math.max(-199,Math.round(20*Math.log10(peak)));
+-    }
+-  };
+-}
+-
+ function createCarAudio(selected) {
+   let ctx, next=0, idle, prompt, lastPacket=0;
+@@ -215,7 +190,5 @@
+     window.dispatchEvent(new Event("car-audio-output"));
+   }
+-  const meter=createCarMeter();
+-  const stats={frames:0,underruns:0,resets:0,leadMs:0,maxLeadMs:0,gapMs:0,
+-    get peakDb(){return meter.read(performance.now())}};
++  const stats={frames:0,underruns:0,resets:0,leadMs:0,maxLeadMs:0,gapMs:0};
+   const nodes=new Set();
+   const aac=createCarAAC(data=>{
+@@ -255,7 +228,7 @@
+   function clear(){
+     for(const n of nodes){n.onended=null;n.stop();n.disconnect()}
+-    nodes.clear();next=0;lead.reset();meter.clear();
+-  }
+-  function stop(resetFormat=true,keepRunning=false){
++    nodes.clear();next=0;lead.reset();
++  }
++  function stop(resetFormat=true){
+     aac.reset();
+     clearTimeout(idle);idle=undefined;clearTimeout(prompt);prompt=undefined;
+@@ -266,5 +239,5 @@
+     surround=null;
+     lastPacket=0;stats.sourceRate=stats.leadMs=stats.gapMs=stats.underruns=0;
+-    if(!keepRunning && ctx?.state==="running")ctx.suspend().catch(()=>{});
++    if(ctx?.state==="running")ctx.suspend().catch(()=>{});
+   }
+   window.addEventListener("pagehide",()=>{
+@@ -276,7 +249,5 @@
+     const delay=1200-(performance.now()-lastPacket);
+     if(delay>0)idle=setTimeout(checkIdle,Math.ceil(delay));
+-    // An app switch is not a socket close. Suspending here discards a
+-    // whole PCM burst while resume() is pending and may need another tap.
+-    else stop(false,true);
++    else stop(false);
+   }
+   function push(data){
+@@ -299,5 +270,5 @@
+     if(lastPacket)stats.gapMs=Math.max(stats.gapMs,Math.round(stamp-lastPacket));
+     lastPacket=stamp;
+-    if(!ctx || ctx.state!=="running" && !prompt)prime();
++    if(!ctx || ctx.state==="suspended" && !prompt)prime();
+     if(ctx.state!=="running"){
+       if(!prompt)prompt=setTimeout(()=>{button.hidden=ctx?.state==="running"},300);
+@@ -345,5 +316,4 @@
+     node.onended=()=>{nodes.delete(node);node.disconnect()};
+     node.start(next);next+=pcm.duration;
+-    meter.add(pcm,performance.now());
+     stats.frames++;
+     stats.leadMs=Math.round((next-now)*1000);

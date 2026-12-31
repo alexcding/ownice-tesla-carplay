@@ -1,0 +1,249 @@
+--- reader.js
++++ reader.js
+@@ -66,10 +66,10 @@
+ 
+ // Packed signed 24-bit LE uses three bytes per sample. The signed high
+ // byte extends the sign. Float32 can represent every normalized S24 value.
+-function unpackMusicPCM(data,bits,left,right,offset=0){
+-  const src=data instanceof DataView?data:new DataView(data);
++function unpackMusicPCM(data,bits,left,right){
++  const src=new DataView(data);
+   if(bits===24){
+-    for(let j=0,i=offset;j<left.length;j++,i+=6){
++    for(let j=0,i=0;j<left.length;j++,i+=6){
+       left[j]=((src.getInt8(i+2)<<16)|src.getUint16(i,true))/8388608;
+       right[j]=((src.getInt8(i+5)<<16)|src.getUint16(i+3,true))/8388608;
+     }
+@@ -81,10 +81,50 @@
+   }
+ }
+ 
+-// The stereo-only adapter sends 1024 packed S24 frames with a 16-byte header.
+-function readCar51(v){
+-  if(v.byteLength!==6160 || v.getUint32(4)!==0x02021830)return null;
+-  return {generation:v.getUint32(8,true),timestamp:v.getUint32(12,true)};
++// Adapter CP51 v1. Legacy six-channel S16LE remains readable.
++// Version 2 explicitly tags both AAC and APAC output with the same clock.
++function readCar51(data){
++  if(data.byteLength<16)return null;
++  const v=new DataView(data);
++  if(v.getUint32(0)!==0x43503531 || v.getUint8(7)!==48)return null;
++  const version=v.getUint8(4),channels=v.getUint8(5),bits=v.getUint8(6);
++  if(version===3){
++    if(channels!==2 || bits!==0 || data.byteLength<=16 || data.byteLength>1552)return null;
++    return {generation:v.getUint32(8,true),timestamp:v.getUint32(12,true),
++      channels,bits,aac:new Uint8Array(data,16)};
++  }
++  if(!(version===1 && channels===6 && bits===16 ||
++       version===2 && (channels===2 || channels===6) && bits===24))return null;
++  if(data.byteLength!==16+1024*channels*(bits/8))return null;
++  return {generation:v.getUint32(8,true),timestamp:v.getUint32(12,true),v,channels,bits};
++}
++function setCarChannels(dst,width){
++  if(width===6 && dst.maxChannelCount>=6){
++    try{
++      dst.channelCount=6;
++      dst.channelInterpretation="discrete";
++      if(dst.channelCount===6 && dst.channelInterpretation==="discrete")return 6;
++    }catch{}
++  }
++  try{dst.channelCount=2;dst.channelInterpretation="speakers"}catch{}
++  return dst.channelCount===2 && dst.channelInterpretation==="speakers"?2:0;
++}
++function unpackCar51(frame,pcm,width){
++  const planes=Array.from({length:width},(_,i)=>pcm.getChannelData(i));
++  const {v,bits,channels}=frame,step=bits/8;
++  const sample=bits===24
++    ? p=>((v.getInt8(p+2)<<16)|v.getUint16(p,true))/8388608
++    : p=>v.getInt16(p,true)/32768;
++  for(let i=0,p=16;i<1024;i++,p+=channels*step){
++    if(width===channels){
++      for(let c=0;c<width;c++)planes[c][i]=sample(p+c*step);
++    }else{
++      // Fold six inputs into stereo, preserving dialogue and omitting LFE.
++      const center=sample(p+2*step);
++      for(let c=0;c<2;c++)planes[c][i]=(sample(p+c*step)+
++        Math.SQRT1_2*(center+sample(p+(4+c)*step)))/(1+Math.SQRT2);
++    }
++  }
+ }
+ 
+ // CP51 is buffered music. On BOX_1189B the phone's 21.33 ms blocks
+@@ -102,8 +142,50 @@
+   };
+ }
+ 
++// CP51 v3 contains one raw AAC-LC stereo access unit. Reset pending
++// callbacks when switching generation, media format or browser session.
++function createCarAAC(render){
++  const config={codec:"mp4a.40.2",sampleRate:48000,numberOfChannels:2,
++    description:new Uint8Array([0x11,0x90])};
++  let failed=false,decoder,samples=0,pending=0;
++  function reset(){
++    const old=decoder;
++    decoder=null;samples=pending=0;failed=false;
++    if(old && old.state!=="closed")old.close();
++  }
++  function fail(){
++    reset();failed=true;
++  }
++  function push(bytes){
++    if(failed || !window.AudioDecoder || !window.EncodedAudioChunk)return fail();
++    try{
++      if(!decoder){
++        const current=decoder=new AudioDecoder({
++          output:data=>{
++            try{
++              if(current!==decoder)return;
++              if(data.sampleRate!==48000 || data.numberOfChannels!==2 ||
++                 data.numberOfFrames!==1024 || !pending)return fail();
++              pending--;
++              render(data);
++            }catch{fail()}finally{data.close()}
++          },
++          error:()=>{if(current===decoder)fail()}
++        });
++        current.configure(config);
++      }
++      if(pending>=24)return fail();
++      pending++;
++      decoder.decode(new EncodedAudioChunk({type:"key",data:bytes,
++        timestamp:Math.round(samples*1e6/48000)}));
++      samples+=1024;
++    }catch{fail()}
++  }
++  return {reset,push,get failed(){return failed}};
++}
++
+ // CPNA carries alternate CarPlay audio independently of buffered media.
+-// Duplicate mono to both front channels, on the stereo output.
++// Duplicate mono to both front channels, even on a discrete 5.1 output.
+ function readGuidance(data,ctx){
+   if(data.byteLength<=12 || data.byteLength>4108)return null;
+   const v=new DataView(data),channels=v.getUint8(5),bits=v.getUint8(6),rate=v.getUint32(8,true);
+@@ -126,10 +208,9 @@
+ function createCarAudio(selected) {
+   let ctx, next=0, idle, prompt, lastPacket=0;
+   const format=createMusicFormat(),lead=createMusicLead();
+-  let prior=null;
+-  function route(){
+-    const dst=ctx.destination;
+-    if(dst.channelCount!==2 && dst.maxChannelCount>=2)dst.channelCount=2;
++  let surround=null, width=2;
++  function route(channels){
++    width=setCarChannels(ctx.destination,channels);
+     window.carAudioOutput={rate:ctx.sampleRate,channels:ctx.destination.channelCount,
+       maxChannels:ctx.destination.maxChannelCount};
+     window.dispatchEvent(new Event("car-audio-output"));
+@@ -163,6 +244,12 @@
+     stats.guideRate=pcm.sampleRate;
+     stats.guidePackets=(stats.guidePackets||0)+1;
+   }
++  const aac=createCarAAC(data=>{
++    if(!selected() || ctx?.state!=="running")return;
++    const pcm=ctx.createBuffer(2,1024,48000);
++    for(let c=0;c<2;c++)data.copyTo(pcm.getChannelData(c),{format:"f32-planar",planeIndex:c});
++    schedule(pcm,true);
++  });
+   const owner=window.frameElement?.ownerDocument;
+   const output=owner?.defaultView?.owniceOutput;
+   const button=document.createElement("button");
+@@ -175,14 +262,16 @@
+     if(!selected())return;
+     if(!ctx){
+       ctx=output?.get() ?? new AudioContext({latencyHint:"interactive"});
++      window.carAudioOutput={rate:ctx.sampleRate,channels:ctx.destination.channelCount,
++        maxChannels:ctx.destination.maxChannelCount};
+       window.carAudioStats=stats;
+-      route();
++      window.dispatchEvent(new Event("car-audio-output"));
+       ctx.onstatechange=()=>{if(ctx?.state==="running")button.hidden=true};
+     }
+     if(ctx.state!=="running")ctx.resume().catch(()=>{});
+   }
+   function activate(e){
+-    if(!e.isTrusted || !selected())return;
++    if(!e.isTrusted || e.target?.closest?.("#audio-check") || !selected())return;
+     // A tap can unlock audio before the first INIT. Once sent, its route wins.
+     if(!ctx && (window.carAudioOnPhone ?? (localStorage.getItem("ownice.carplay.audio")==="phone")))return;
+     if(ctx?.state!=="running")prime();
+@@ -196,12 +285,14 @@
+     nodes.clear();next=0;lead.reset();
+   }
+   function stop(resetFormat=true,keepRunning=false){
++    aac.reset();
+     clearTimeout(idle);idle=undefined;clearTimeout(prompt);prompt=undefined;
+     button.hidden=true;
+     clear();
+     if(!keepRunning)clearGuidance();
+     if(resetFormat)format.reset();
+-    prior=null;
++    if(surround && ctx)route(2);
++    surround=null;
+     lastPacket=0;stats.sourceRate=stats.leadMs=stats.gapMs=stats.underruns=0;
+     if(!keepRunning && !output?.casting && ctx?.state==="running")ctx.suspend().catch(()=>{});
+   }
+@@ -222,16 +313,22 @@
+   }
+   function push(data){
+     if(!selected())return false;
+-    const v=new DataView(data),tag=v.byteLength>=4?v.getUint32(0):0;
+-    if(tag===0x43504e41){playGuidance(data);return true}
+-    const frame=tag===0x43503531?readCar51(v):null;
++    if(data.byteLength>=4 && new DataView(data).getUint32(0)===0x43504e41){
++      playGuidance(data);
++      return true;
++    }
++    const frame=readCar51(data);
+     if(frame)format.noteFramed();
+-    else if(tag===0x43503531)return true;
+-    else if(!format.accepts(v.byteLength))return false;
++    else{
++      // Check the tag before using length to infer a legacy PCM packet.
++      if(data.byteLength>=4 && new DataView(data).getUint32(0)===0x43503531)return true;
++      if(!format.accepts(data.byteLength))return false;
++    }
+     const stamp=performance.now();
+     const rate=frame?48000:format.observe(stamp);
+     stats.sourceRate=rate;stats.origin=frame?"reported":format.origin;
+-    stats.bits=frame?24:format.bits;stats.channels=2;stats.codec="PCM";
++    stats.bits=frame?frame.bits:format.bits;stats.channels=frame?frame.channels:2;
++    stats.codec=frame?.aac?(aac.failed?"AAC unavailable":"AAC-LC"):"PCM";
+     // A single idle timer per stream avoids allocating a fresh timer
+     // on each 21 ms packet during continuous playback.
+     if(!idle)idle=setTimeout(checkIdle,1200);
+@@ -244,12 +341,28 @@
+     }
+     if(prompt){clearTimeout(prompt);prompt=undefined;button.hidden=true}
+     if(frame){
+-      if(!prior || prior.generation!==frame.generation ||
+-         frame.timestamp!==((prior.timestamp+1024)>>>0))clear();
+-    }else if(prior)clear();
+-    prior=frame;
+-    const pcm=ctx.createBuffer(2,1024,rate);
+-    unpackMusicPCM(v,stats.bits,pcm.getChannelData(0),pcm.getChannelData(1),frame?16:0);
++      const change=surround && !!surround.aac!==!!frame.aac;
++      const continuous=surround && frame.timestamp===((surround.timestamp+1024)>>>0);
++      if(!continuous || surround.generation!==frame.generation || change || surround.channels!==frame.channels ||
++          ctx.destination.channelCount!==width || (width===6 && ctx.destination.maxChannelCount<6)){
++        aac.reset();
++        // Preserve scheduled stereo PCM when switching to direct AAC.
++        if(!(change && frame.aac && continuous && surround.channels===2))clear();
++        route(frame.channels);
++      }
++      surround=frame;
++    }else if(surround){
++      aac.reset();clear();route(2);surround=null;
++    }
++    if(!width){route(frame?frame.channels:2);if(!width)return true;}
++    if(frame?.aac){
++      aac.push(frame.aac);
++      stats.codec=aac.failed?"AAC unavailable":"AAC-LC";
++      return true;
++    }
++    const pcm=ctx.createBuffer(width,1024,rate);
++    if(frame)unpackCar51(frame,pcm,width);
++    else unpackMusicPCM(data,format.bits,pcm.getChannelData(0),pcm.getChannelData(1));
+     return schedule(pcm,!!frame);
+   }
+   function schedule(pcm,buffered){

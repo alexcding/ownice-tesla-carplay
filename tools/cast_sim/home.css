@@ -1,0 +1,145 @@
+/* Simulator Home delegates to the original controls. */
+.tesla-editor{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 8px;
+ padding:0 12px 12px;color:#18191d;background:white;border-radius:18px;font:500 14px system-ui}
+.tesla-editor :is(.car-model,.car-background){display:flex;flex:1 1 196px;background:#eaecef;border-radius:26px;padding:3px}
+.tesla-editor button{display:grid;place-items:center;flex:1;min-height:44px;min-width:44px;padding:0;cursor:pointer;
+ border:0;border-radius:24px;color:inherit;background:none;font:inherit;letter-spacing:-.02em;touch-action:pan-y}
+.tesla-editor :is(.car-model,.car-background) [aria-pressed=true]{background:linear-gradient(#fff,#fafafa);
+ box-shadow:inset 0 0 0 1px #fff,0 1px 4px #18254024}
+.tesla-editor .car-paint{display:flex;flex-wrap:wrap;justify-content:center;max-width:100%}
+.tesla-editor .car-paint button{flex:none}
+.tesla-editor .car-paint button:before{content:"";width:30px;height:30px;border-radius:50%;
+ background:linear-gradient(160deg,transparent 36%,#ffffff40 37%,transparent 55%),var(--finish);
+ box-shadow:inset 0 0 0 1px #0002,inset 0 2px 3px #fff6,0 1px 2px #0b15331c}
+.tesla-editor .car-paint [aria-pressed=true]:before{outline:2px solid #007aff;outline-offset:3px}
+.tesla-editor>span{color:#505567;margin:0 auto;font-size:14px}
+[data-home] #instr{min-height:0;overflow:hidden;background:var(--paper,#fafbfc);--ink:#15161a;--sub:#626671}
+[data-home] #instr>.mask,[data-home] #instr .opt-box .hu-options,[data-home] #instr .opt-box .hu-options-full,
+[data-home] #instr .opt-box>.footer,[data-home] #instr .center-box:has(>.sim-art)>.center-box{display:none}
+[data-home] #instr .opt-tips{margin:0}
+[data-home] #instr .top-bar{display:none}
+[data-home] #instr .opt-box>.center-box{position:absolute;inset:0;justify-content:center}
+#instr .sim-art{isolation:isolate;display:flex;flex-direction:column;justify-content:center;align-items:center;position:absolute;inset:6% 0 0;
+ font:400 min(2.15vw,4.3vh)/1.22 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;letter-spacing:-.02em;color:var(--ink)}
+#instr .sim-art h1{font:650 2.1em/1.04 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;letter-spacing:-.05em;color:inherit;margin:0}
+#instr .sim-art p{margin:.55em 0 0;font:inherit;color:var(--sub)}
+.sim-art svg{width:1.55em;display:block}
+.sim-art :is(i,b,strong){font:inherit}
+[data-home="1"] #instr{--ink:#202d40;--sub:#667488}
+[data-home="1"] #instr .sim-art{inset:0}
+[data-home="1"] #instr h1{font-size:1.85em;font-weight:580;letter-spacing:-.047em}
+[data-home="1"] #instr .sim-art p{font-size:.88em}
+.ripple{position:relative;width:14em;aspect-ratio:1;margin:-1.75em 0 1em;
+ background:radial-gradient(circle,#b7d8fc66,transparent 70%)}
+.ripple i{position:absolute;inset:0;border-radius:50%;
+ border:1px solid #8daede45;border-bottom-color:#ffffffd9;
+ box-shadow:inset 0 .14em .5em #6492cd15,0 .18em .55em #7599ca18,inset 0 -.15em .35em #fff;
+ background:linear-gradient(145deg,#fff8,transparent 45%,#abcfff1c);opacity:.36}
+.ripple i:nth-child(2){inset:10%;opacity:.56}
+.ripple i:nth-child(3){inset:20%;opacity:.76}
+.ripple i:nth-child(4){inset:30%;opacity:1}
+.ripple i:last-child{inset:40%;opacity:1;border:1px solid #ffffffdb;
+ background:radial-gradient(ellipse at 32% 15%,#fff 0%,#dbf5ff 19%,#91c8f7 47%,#739de4 78%,#d6edff 100%);
+ box-shadow:inset 0 -.16em .45em #fff9,0 .32em .8em #4b87cb40,0 0 1.3em #a2d9ff85}
+[data-home="4"] #instr .sim-art{inset:0 0 16%;color:#242039}
+.hills{position:absolute;inset:0 0 -20%;overflow:hidden;pointer-events:none}
+.hills i{position:absolute;width:155%;height:68%;border-radius:50%;bottom:-42%;transform:rotate(-10deg);background:linear-gradient(#a480ae,#ffd5ba);right:-54%}
+.hills i:nth-child(2){transform:rotate(13deg);background:linear-gradient(180deg,#7869ad,#df98ad);left:-70%;bottom:-43%}
+.hills i:nth-child(3){bottom:-54%;right:-48%;transform:rotate(-15deg);background:linear-gradient(#5752a1,#25295a)}
+.hills i:nth-child(4){bottom:-57%;left:-66%;transform:rotate(9deg);background:linear-gradient(#32346b,#533b78)}
+.today{font-size:1.12em;font-weight:550}
+.clock{font-size:5.9em;font-weight:650;letter-spacing:-.025em;line-height:1.06;margin:0 0 .22em;
+ font-variant-numeric:tabular-nums;white-space:nowrap}
+.waiting{display:flex;align-items:center;gap:.56em;background:#ffffff69;border:1px solid #fff7;padding:.56em 1em;border-radius:2em;font-size:.82em;font-weight:520}
+.waiting:before{content:"";width:.48em;height:.48em;background:#6655ba;border-radius:50%}
+/* Quiet receiver identity and a single Home control. */
+#instr .sim-bar{position:fixed;left:clamp(15px,3vw,36px);top:clamp(15px,3vh,32px);z-index:5;
+ max-width:calc(100vw - 112px)}
+#sim-car{display:flex;align-items:center;gap:8px;height:48px;max-width:100%;padding:0 17px;
+ font:550 16px/1.25 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;letter-spacing:-.02em;
+ border:0;border-radius:24px;color:#141417;cursor:pointer;touch-action:manipulation;
+ background:linear-gradient(#ffffffeb,#ffffff97 60%,#ffffffc4),#e9ebef5c;
+ box-shadow:inset 0 0 0 1px #fffffff2,inset 0 2px 4px #ffffffbd,inset 0 -4px 8px #6571840a,
+  0 1px 3px #252d4510,0 6px 19px #1d2c4712}
+#sim-car:active{opacity:.7}
+#sim-car:focus-visible{outline:2px solid #0074de;outline-offset:3px}
+#sim-car svg{width:22px;flex-shrink:0}
+#sim-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border-left:1px solid #2224;
+ padding-left:12px;margin-left:4px;color:#424956;font-weight:450}
+/* Original sheets stay hidden. The dialog hosts the active controls. */
+[data-home] #app .settings-page-land,[data-home] #zq-panel{display:none!important}
+@media(max-aspect-ratio:1/1){
+ #instr .sim-art{font-size:3.5vw}
+}
+#sim-approval{box-sizing:border-box;width:min(440px,94vw);margin:auto;padding:0 18px 14px;
+ max-height:94vh;overflow:auto;border:1px solid #fffa;border-radius:26px;background:#f3f4f9;
+ color:#171922;box-shadow:0 24px 90px #14264b44;font:16px/1.25 -apple-system,system-ui,sans-serif}
+#sim-approval::backdrop{background:#16213459;backdrop-filter:blur(10px)}
+#sim-approval button{color:#0065cb;cursor:pointer;background:transparent;border:none;font:inherit;padding:10px 4px}
+#sim-approval h2{font:650 20px system-ui;letter-spacing:-.04em;margin:0}
+#sim-approval{width:min(340px,92vw);padding:20px;text-align:center}
+#sim-approval h2{margin:4px 0 18px}
+#sim-approval button{width:46%;background:#e0e6ee;border-radius:14px;margin:0 2%}
+#sim-approval button:last-child{background:#0065cb;color:white}
+
+
+/* The clock drives these variables once per minute in Home and its previews. */
+[data-home]{
+ --light:100%;--warmth:0%;--azimuth:0;--elevation:1;
+ --spot:calc(50% - 24% * var(--azimuth));
+ --day-top:color-mix(in srgb,var(--top),var(--gold) var(--warmth));
+ --day-base:color-mix(in srgb,var(--base),var(--peach) var(--warmth));
+ --sky:color-mix(in srgb,var(--dark),var(--day-top) var(--light));
+ --horizon:color-mix(in srgb,var(--dim),var(--day-base) var(--light));
+ --gold:#ffe0c5;--peach:#ffb28f;
+}
+[data-home="1"]{
+ --top:#fff;--base:#e8f0fa;--dark:#22334c;--dim:#080f1c;--peach:#fae2db;--gold:#fff7ed;
+ --paper:radial-gradient(ellipse at var(--spot) 40%,var(--sky),var(--horizon) 88%)}
+[data-home="1"] .ripple{filter:hue-rotate(calc(-20deg * var(--azimuth)))}
+[data-home="4"]{
+ --top:#93c4f5;--base:#ffdbc0;--dark:#111735;--dim:#625a92;--gold:#bc9bc9;
+ --paper:linear-gradient(var(--sky),color-mix(in srgb,#383e76,#efddf1 var(--light)) 45%,var(--horizon) 75%,#ee9668)}
+.hills{filter:brightness(calc(50% + var(--light) * .5))}
+:is([data-home="7"],[data-home="10"]){
+ --top:#f8f9fa;--base:#e1e4e7;--dark:#10131b;--dim:#3c4554;--gold:#fff4e9;--peach:#d8c6bc;
+ --paper:radial-gradient(ellipse at var(--spot) 42%,#ffffff1f,transparent 60%),
+ linear-gradient(var(--sky) 26%,var(--horizon) 61%,var(--sky) 97%)}
+:is([data-home="7"],[data-home="10"]) #instr{--ink:#30343b}
+[data-home="8"]{
+ --top:#253954;--base:#83a7d7;--dark:#050b13;--dim:#495d82;--gold:#302b49;
+ --paper:radial-gradient(ellipse 80% 42% at var(--spot) 56%,var(--horizon),var(--sky) 80%)}
+[data-home="8"] #instr{--ink:#f3f7ff}
+[data-home][data-sky="night"] #instr{--ink:#f0f4ff;--sub:#c4cfe1}
+[data-home][data-sky="night"] .waiting{background:#10163848;border-color:#fff3}
+[data-sky="night"] .waiting:before{background:#b6bdfd}
+[data-sky="night"] .ripple i:not(:last-child){filter:brightness(.7)}
+[data-sky="night"] #instr .sim-art{color:#f0f4ff}
+[data-sky="night"] .ev-status:before{background:#8bc6ec}
+:is([data-home="7"],[data-home="10"],[data-home="8"]) #instr .sim-art{
+ inset:0;overflow:hidden;font-size:min(2.3vw,3.8vh)}
+.sim-art .vehicle,.sim-art .night-road{position:absolute;display:block;height:auto;pointer-events:none}
+.sim-art :is(.studio-time,.drive-time){display:flex;flex-direction:column;align-items:center;position:absolute}
+.sim-art :is(.studio-time,.drive-time) .clock{font:490 4.45em/1.06 system-ui;
+ font-variant-numeric:tabular-nums;letter-spacing:-.02em;margin:.035em 0 0}
+.sim-art :is(.studio-time,.drive-time) .today{font:510 .85em/1.5 system-ui;letter-spacing:.005em;opacity:.78}
+.sim-art .ev-status{font:500 .9em/1.35 system-ui;letter-spacing:-.02em;display:flex;align-items:center;gap:.6em}
+.ev-status:before{content:"";width:.46em;height:.46em;background:#379a70;border-radius:100%}
+[data-home="10"]{--top:#fff;--base:#f3f5f8;--gold:#fff;--peach:#faf7f5;--dark:#d3dbe6;--dim:#f4f7fa}
+[data-home="10"][data-sky] #instr .sim-art{color:#262d38}
+[data-home="10"][data-sky] .ev-status:before{background:#369369}
+.studio-time{top:14%}
+.sim-art .profile{width:min(81vw,110vh);bottom:5%}
+.sim-art .profile{filter:brightness(calc(75% + var(--light) * .25))}
+:is([data-home="7"],[data-home="10"]) .ev-status{margin-top:.85em;opacity:.85}
+.sim-art .night-road{bottom:0;width:100%;height:60%;filter:brightness(calc(90% + var(--light) * .65))}
+.sim-art .rear{width:min(28vw,39vh);bottom:4%}
+.drive-time{top:16%}
+.drive-time .ev-status{margin-top:1em;color:#d4e2f6}
+.drive-time .ev-status:before{background:#6ca7ff}
+@media(max-aspect-ratio:1/1){
+ :is([data-home="7"],[data-home="10"],[data-home="8"]) #instr .sim-art{font-size:min(3.65vw,3.3vh)}
+ .studio-time,.drive-time{top:19%}
+ .sim-art .profile{width:95vw;bottom:14%}
+ .sim-art .rear{width:41vw;bottom:7%}
+}
