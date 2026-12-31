@@ -42,8 +42,6 @@
     // The geometric mean is where both rectangles fill equal viewport area.
     const ratio = w/h, middle = this.wide.w/this.wide.h;
     if (ratio >= Math.sqrt(middle * this.w/this.h)) return 0;
-    // Preserve the full grid height in the default Tesla side window.
-    if (this.key === "auto" && ratio <= 4/3) return 1;
     return ratio < Math.sqrt(middle * this.side/this.h) ? 1 : 2;
   }
   for (const profile of DISPLAYS) profile.area = closestArea;

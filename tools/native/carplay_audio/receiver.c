@@ -322,6 +322,19 @@ static int handle(unsigned op,void *ctx,struct Args103 *a,Serializer serialize){
         }
         if(key_index)CFRelease(key_index);
     }
+#ifdef OWNICE_RATE_EVENTS
+    // rc describes dispatch, not playback. The worker accepts only 0 or 1.
+    if(op==Control && q && rc==1 && label &&
+       (!strcmp(label,"SETRATE") || !strcmp(label,"SETRATEANCHORTIME") || !strcmp(label,"rate"))){
+        void *k=key("rate");
+        if(k){
+            int err=0;
+            int64_t rate=CFDictionaryGetInt64(q,k,&err);
+            CFRelease(k);
+            if(!err && (rate==0 || rate==1))label=rate?"music-play":"music-pause";
+        }
+    }
+#endif
     if(op==Control && q)CFRelease(q);
     if(op!=Feedback && label)event(label,rc);
     if(rc!=1){

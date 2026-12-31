@@ -908,3 +908,38 @@ were zero, then the receiver reported 1920×1080. The live USB player
 maintained one connection across two full/side cycles, wake and Logs.
 A powered walk-away with the iPhone is still unconfirmed. To undo this
 delta install restore-stability.zip and reboot to +d54550133caa.
+
+### Extended view areas on BOX_1189B, 2.9.11-oc28+18b5c2de4ba5
+
+The native pair registers nine rectangles at the origin of one coded
+display. Each has a matching rectangular safe area. The player selects the
+one with the greatest proportional coverage and waits for a matching
+VideoConfig before cropping. Full display status is submission only.
+A resize changes the active area, while a resolution change renegotiates
+the display. This follows Apple's public [view area guidance](https://developer.apple.com/videos/play/wwdc2019/252/?time=396).
+The extra ratios, pixel multipliers and selection algorithm are project
+choices. The commercial MFi specification was unavailable for comparison.
+
+With Smart Display Zoom off and 120 DPI, the iPhone supplied Native
+1920×1080, 1.2× 2304×1296, 1.3× 2496×1404, 1.4× 2688×1512 and
+1.5× 2880×1620. Each decoded with confirmed 4:3 geometry and mapped
+input in a fixed 1200×900 Mac Chrome viewport over adapter Wi-Fi.
+The last tested profile was 1.2×. Preferences are browser-local.
+The two largest modes exceed the usual 3.7 MP budget. Sustained
+frame rates, driving conditions and Tesla browser performance are untested.
+
+At 1.2× a rapid sequence across all nine areas kept one INIT and one
+control connection. A separate initial 1184×920 run failed to confirm the
+side view and retained full-stream margins. Subsequent attempts passed,
+including the complete sequence. No arbitrary crop was applied on timeout.
+The unconfirmed initial layout and long-term reliability remain open.
+
+The local build requires the exact verified previous packages, the pinned
+stock archive and the original receiver build inputs. Run
+`python3 -I tools/native/multitouch/expanded.py --firmware <stock.zip>`
+from the three-view +3db2305a8ff4 baseline. Run
+`tools/native/multitouch/test_layouts.py` in the project ARM test
+environment and `node tools/cast_device/test_live_resize.mjs --wifi --expanded`
+with one connected iPhone and no competing player. The reverse package
+`build/carplay-audio/restore-expanded-views.zip` restores +3db2305a8ff4.
+Both directions require restarting the adapter after verified installation.

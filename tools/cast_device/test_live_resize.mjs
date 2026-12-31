@@ -36,12 +36,21 @@ function sample(){
     return win.document.elementFromPoint(x,y)===c&&p&&
       Math.abs(p.x-q*b.w)<=2&&Math.abs(p.y-(1-q)*b.h)<=2;
   });
-  return {viewport:[win.innerWidth,win.innerHeight],area:z.areaStatus,
+  // A full viewport can still be a distorted picture. Check both axes
+  // against the same scale, including the interval before the next frame.
+  const scale = b && Math.min(win.innerWidth/b.w,win.innerHeight/b.h);
+  const fitted = !!b && Math.abs(r.width-b.w*scale)<1 && Math.abs(r.height-b.h*scale)<1 &&
+    Math.abs(r.left+r.right-win.innerWidth)<2 && Math.abs(r.top+r.bottom-win.innerHeight)<2;
+  return {fitted,picture:[r.width,r.height],viewport:[win.innerWidth,win.innerHeight],area:z.areaStatus,
     canvas:[c.width,c.height],bounds:[b?.w,b?.h],mapped,decoded:z.decoded??z.stats?.size,
     kicks:z.kicks,init:z.lastInit?.h};
 }
 const resize=(width,height)=>call("Emulation.setDeviceMetricsOverride",{width,height,deviceScaleFactor:1,mobile:false});
 let first, opens=0, inits=0;
+const expanded=process.argv.includes("--expanded");
+const layouts=new Map([[920,[1296,1296]],[1200,[1728,1296]],[1350,[1920,1280]],
+  [1440,[2064,1290]],[1600,[2304,1296]],[1700,[2304,1152]],[1680,[2240,960]],
+  [1184,[1424,1106]],[850,[1408,1296]]]);
 async function verify(width,height){
   const start=Date.now();
   let since, state;
@@ -49,11 +58,16 @@ async function verify(width,height){
     const result=await call("Runtime.evaluate",{expression:"("+sample+")()",returnByValue:true});
     if(result.exceptionDetails)throw Error(result.exceptionDetails.exception.description);
     state=result.result.value;
-    const goal=[width===1920?1920:1168,state.init];
-    if(state.viewport?.join()===String([width,height])&&state.mapped&&
-      [1078,1080].includes(state.init)&&state.decoded==="1920x"+state.init&&
+    if(state.viewport?.join()===String([width,height]) && state.bounds?.[0] && first)
+      assert.ok(state.fitted,JSON.stringify(state));
+    const full=expanded?width===1600:width===1920;
+    const goal=expanded?layouts.get(width):full?[1920,state.init]:[1184,920];
+    const stream=expanded?2304:1920;
+    const lines=expanded?1296:1080;
+    if(state.viewport?.join()===String([width,height])&&state.fitted&&state.mapped&&
+      [lines-2,lines].includes(state.init)&&state.decoded===stream+"x"+state.init&&
       state.canvas.join()===String(goal)&&state.bounds.join()===String(goal)&&
-      state.area===(width===1920?"Full submitted":"Side confirmed")){
+      state.area===(full?(expanded?"Full confirmed":"Full submitted"):"Side confirmed")){
       since??=Date.now();
       if(Date.now()-since>=650){
         const session=[opens,inits,state.init,state.kicks];
@@ -110,13 +124,27 @@ try{
   const {targetId}=await call("Target.createTarget",{url:"about:blank"});
   ({sessionId}=await call("Target.attachToTarget",{targetId,flatten:true}));
   await call("Network.enable");
+  if(expanded){
+    // Set the requested profile in this isolated test origin before INIT.
+    await call("Page.enable");
+    await call("Page.addScriptToEvaluateOnNewDocument",{source:`
+      if(location.hostname==="www.zbox.link")
+        localStorage.setItem("zq.settings",JSON.stringify({res:"medium"}));
+    `});
+  }
   await resize(1184,920);
   await call("Page.navigate",{url:"https://www.zbox.link/cast.html"});
   await verify(1184,920);
-  for(const [w,h] of [[1920,1080],[1184,920],[1920,1080],[1184,920]]){
+  const sizes=expanded?[[920,920],[1200,900],[1350,900],[1440,900],[1600,900],
+    [1700,850],[1680,720],[850,782],[1184,920]]:[[1920,1080],[1184,920]];
+  for(const [w,h] of sizes){
     await resize(850,782);await wait(60);
     await resize(1344,920);await wait(65);
-    await resize(w,h);await verify(w,h);
+    await resize(w,h);
+    await wait(100);
+    const early=await call("Runtime.evaluate",{expression:"("+sample+")()",returnByValue:true});
+    assert.ok(early.result.value.fitted,"stretched or clipped during transition");
+    await verify(w,h);
   }
   if(process.argv.includes("--wake")){
     // Trigger the display's online handlers twice. The receiver still answers
@@ -146,7 +174,7 @@ try{
       const button=document.getElementById("log-clear");
       button.click();
       return {adapter:logs.includes("Wi-Fi")&&logs.includes("Bluetooth"),
-        size:logs.includes("1920×"),views:display.includes("View 1168×")&&display.includes("Stream 1920×"),
+        size:logs.includes("${expanded?2304:1920}×"),views:display.includes("View ${expanded?1424:1184}×")&&display.includes("Stream ${expanded?2304:1920}×"),
         confirmed:button.textContent==="Confirm clear",status:text("log-state"),
         visible:document.getElementById("connections").getBoundingClientRect().width>0};
     })()`});

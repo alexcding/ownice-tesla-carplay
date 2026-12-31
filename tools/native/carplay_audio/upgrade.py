@@ -88,7 +88,7 @@ def make(name,src,dst,guards, *, startup_pair=None):
         paths.append(CAST_INIT)
     if CAST_INIT in src:
         run(["sh","-n"],input=dst[CAST_INIT],check=True)
-    for p in (CAST, VIDEO_JS, SETTINGS_JS, ZLINK):
+    for p in (CAST, VIDEO_JS, SETTINGS_JS, ZLINK, AIR):
         if p in src and p in dst: paths.append(p)
     check(set(paths)==set(src)|set(dst))
     paths=[p for p in paths if src.get(p)!=dst.get(p)]
@@ -145,7 +145,7 @@ trap 'exit 1' HUP INT TERM
     if S24 not in dst:script+=f'rm -f "$root/{S24}"\n'
     for p,b in dst.items():
         script+=f'[ "$(digest "$root/{p}")" = "{sha(b)}" ]\n'
-    web_only=not {PLUGIN,S24,RESTORE,ZLINK,BT,*WIFI}.intersection(paths)
+    web_only=not {PLUGIN,S24,RESTORE,ZLINK,AIR,BT,*WIFI}.intersection(paths)
     script+=f'''sync
 id=$(cat "$root/{BUILD_ID_PATH}")
 '''

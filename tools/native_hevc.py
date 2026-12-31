@@ -157,7 +157,7 @@ def getter(name, symbol, dereference=False):
 
 
 def payload(elf, name, directory, diagnostics=False, keep_video_focus=False, view_areas=False, frame_timing=False,
-            prewarm_carplay=False, fast_touch=False, fast_wifi_info=False, trace_controller=False):
+            prewarm_carplay=False, fast_touch=False, fast_wifi_info=False, trace_controller=False, extended_views=False):
     base = align(max(p[2] + p[5] for p in elf.ph if p[0] == 1))
     asm = ".syntax unified\n.thumb\n.text\n"
     cfiles, patches = [], []
@@ -667,6 +667,17 @@ zq_area_event:
     ldr r3, [sp, #0x10]
     b.w area_normal
 """
+        if extended_views:
+            # Operation 2 carries the additional rectangle index in token
+            # bits 19..21. The read-only operation 3 is unchanged.
+            asm = asm.replace("    bl zq_switch_area", """    cmp r1, #2
+    bne 2f
+    ubfx r2, r8, #19, #3
+    adds r1, r1, r2
+    cmp r1, #3
+    it hs
+    addhs r1, #1
+2:  bl zq_switch_area""")
         patches.append((0x1dd70, bytes.fromhex("059a049b"), "zq_area_event"))
         patches.append((0x20f78, bytes.fromhex("94ed160a"), "zq_area_config_entry"))
         absolute["area_config_resume"] = 0x20f7d
@@ -704,6 +715,8 @@ zq_area_event:
     for source in [stub, *(SOURCES / f for f in cfiles)]:
         obj = directory / (source.stem + ".o")
         extra = ["-DZQ_DIAG"] if diagnostics and source.name == "screen_hevc.c" else []
+        if extended_views and source.name in ("view_areas.c","view_control.c"):
+            extra.append("-DZQ_EXTENDED_VIEWS")
         if frame_timing and name == "libScreenStream.so":
             extra.append("-DZQ_FRAME_TIMING")
         if view_areas and source.name == "carplay_hevc.c":
@@ -731,7 +744,7 @@ zq_area_event:
 
 
 def patch_native(name, original, directory, diagnostics=False, keep_video_focus=False, view_areas=False, frame_timing=False,
-                 prewarm_carplay=False, fast_touch=False, fast_wifi_info=False, trace_controller=False):
+                 prewarm_carplay=False, fast_touch=False, fast_wifi_info=False, trace_controller=False, extended_views=False):
     if name not in STOCK_HASHES or hashlib.sha256(original).hexdigest() != STOCK_HASHES[name]:
         raise ValueError(f"{name}: stock SHA-256 mismatch; refusing patch")
     if name == TOUCH_LIB and not fast_touch:
@@ -746,7 +759,7 @@ def patch_native(name, original, directory, diagnostics=False, keep_video_focus=
     if trace_controller and not (fast_wifi_info and diagnostics):
         raise ValueError("controller trace requires Wi-Fi readiness and diagnostics")
     base, code, patches, symbols = payload(elf, name, directory, diagnostics, keep_video_focus, view_areas,
-                                          frame_timing, prewarm_carplay, fast_touch, fast_wifi_info, trace_controller)
+                                          frame_timing, prewarm_carplay, fast_touch, fast_wifi_info, trace_controller, extended_views)
     result = bytearray(original)
     if fast_wifi_info and name == "libzlink-main.so":
         rw = [i for i,p in enumerate(elf.ph) if p[0] == 1 and p[6] == 6 and p[2]+p[5] == 0xf2f70]

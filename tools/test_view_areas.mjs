@@ -47,8 +47,13 @@ for (const height of [1080, 1078, 720, 718]) {
     const before = now;
     controller.schedule(1920,1080);
     controller.schedule(848,782);
+    assert.equal(timers.size,0);
     controller.schedule(1920,1080);
-    assert.deepEqual(updates.at(-1),[profile.w,false]);
+
+    assert.equal(controller.width(profile.w),profile.side);
+    assert.deepEqual(updates,[[profile.side,true]]);
+    controller.schedule(1920,1080);
+    assert.equal(timers.size,1);
     await step();
     assert.equal(status,"Full requested");
     assert.ok(now - before >= 290, "wait for side animation after 70 ms of polling");
@@ -75,6 +80,7 @@ for (const height of [1080, 1078, 720, 718]) {
 console.log("Both stream sizes and recovery heights restore full bounds even when status polling is interrupted.");
 const settings = readFileSync(new URL("../player/zq-settings.js", import.meta.url),"utf8");
 const profiles = vm.runInNewContext(settings.slice(settings.indexOf("  const DISPLAYS ="),settings.indexOf("  const PAIRED_RESOLUTIONS"))+"\nDISPLAYS");
-assert.deepEqual([profiles[0].area(1184,920), profiles[0].area(1920,1080), profiles[0].area(1184,920)], [1,0,1]);
+assert.deepEqual([profiles[0].area(1184,920), profiles[0].area(1920,1080), profiles[0].area(1184,920)], [2,0,2]);
+assert.equal(profiles[0].area(850,782),1);
 assert.equal(profiles[0].area(1400,1000),2);
 for (const other of profiles.slice(1)) assert.equal(other.area(1184,920),2);

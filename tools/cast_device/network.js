@@ -548,12 +548,21 @@ const network=(()=>{
           if(action==="play"){
             if(item.ctx && item.ctx.state!=="running")item.ctx.resume().catch(()=>{});
             item.applyMute();
-            try{await video.play()}catch(e){
-              if(e.name!=="NotAllowedError" || active!==item) throw e;
-              item.autoplayMuted=true;
-              item.applyMute();
-              await video.play();
-            }
+            // Both attempts share one budget inside the receiver's 5 s
+            // command deadline. The outer catch closes and unloads on expiry.
+            let timer;
+            const timeout=new Promise((_,reject)=>{
+              timer=setTimeout(()=>reject(Error("Playback timeout")),3800);
+            });
+            try{
+              try{await Promise.race([video.play(),timeout])}catch(e){
+                if(e.name!=="NotAllowedError" || active!==item || signal.aborted)throw e;
+                item.autoplayMuted=true;
+                item.applyMute();
+                await Promise.race([video.play(),timeout]);
+              }
+            }finally{clearTimeout(timer)}
+            if(active!==item || signal.aborted)throw Error("Playback cancelled");
             if(pin && (localMode==="dlna" || localMode==="auto"))item.startupUntil??=performance.now()+8000;
             show(item,video);
           }else if(action==="pause"){

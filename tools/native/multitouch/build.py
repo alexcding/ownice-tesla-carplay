@@ -19,10 +19,12 @@ TARGET = '838ef7d61bd243f71e42279688bc5480c50fd32bf925c511c7e96a8a115b5240'
 
 
 def native(original):
-    check(sha(original) == SOURCE)
+    extended = sha(original) == "18fb5c30331035ca262c40e0f5159e4a8e885f13dcd6b9848f61e620f5bc4f91"
+    check(extended or sha(original) == SOURCE)
+    size = 2100 if extended else 0x72b
     elf = ELF(original)
     rx, rw = elf.ph[4], elf.ph[2]
-    check(rx == [1,0xf0000,0x100000,0x100000,0x72b,0x72b,5,65536])
+    check(rx == [1,0xf0000,0x100000,0x100000,size,size,5,65536])
     check(rw[2]+rw[5] == 0xf2f74 and rw[6] == 6)
     # cp_touch references this same HID handle before and after report packing.
     for load,pc in ((0x5b23c,0x5b208),(0x5b240,0x5b226)):
@@ -49,13 +51,13 @@ def native(original):
     (WORK/'imports.S').write_text(asm)
     (WORK/'input.ld').write_text(defs + """
 SECTIONS {
-    . = 0x10072c;
+    . = @START@;
     .input : { *(.text*) *(.rodata*) }
     .invalid : { *(.data*) *(.bss*) *(.got*) *(.init_array*) *(.fini_array*) }
     /DISCARD/ : { *(.ARM.exidx*) *(.ARM.extab*) *(.comment*) *(.note*) }
     ASSERT(SIZEOF(.invalid) == 0, "unexpected writable data")
 }
-""")
+""".replace("@START@",hex(rx[2]+((size+3)&~3))))
     for src in [WORK/'imports.S', HERE/'touch.c']:
         run([tool('clang','ZQ_CLANG'),'--target=armv7-linux-gnueabihf','-mthumb','-mcpu=cortex-a7',
              '-mfpu=vfpv3-d16','-mfloat-abi=hard','-Oz','-ffreestanding','-fPIC','-fno-builtin',
@@ -69,7 +71,7 @@ SECTIONS {
     # Existing executable segment ends before the section table. Insert
     # there, moving only the non-loaded string table and section headers.
     end = rx[1]+rx[4]
-    code = b'\0'+payload.section('.input')
+    code = bytes(-size%4)+payload.section('.input')
     code += bytes(-len(code)%4)
     check(elf.e[6] >= end and len(code) < 0x1000)
     image = bytearray(original[:end]+code+original[end:])

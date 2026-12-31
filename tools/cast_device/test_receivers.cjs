@@ -12,7 +12,15 @@ if(!html.includes(network)){
   const end=diagnostic>=0?diagnostic:html.indexOf("startPlayer();</script>",start);
   const history=html.indexOf("// Log only known state names",start);
   network=html.slice(start,history>=0?history:end).trimEnd()+"\n";
-  assert.equal(require("node:crypto").createHash("sha256").update(network).digest("hex"),history>=0 && !network.includes("pin.nva")?"f0591bd7bd3cf4ac590a071ed9a7acfbecaac122792c6728d74cc39eecd37bb9":history>=0?"8bc6cdbda77e7d5211a18f96a129c0c50e720f7e4cb14a95b1b578a4d0200908":"86599897d25cd59379de2ad7d25cc84dafcb9bec4381ec08d8356b4184ce9af5");
+  const digest=require("node:crypto").createHash("sha256").update(network).digest("hex");
+  if(history>=0 && !network.includes("pin.nva")){
+    assert.ok([
+      "f0591bd7bd3cf4ac590a071ed9a7acfbecaac122792c6728d74cc39eecd37bb9", // standard DLNA
+      "43ac48bc82b86d795b327f2ec95362907b49fa5d9c1b7fb6fcefd8f194220826"  // wake recovery
+    ].includes(digest),digest);
+  }else assert.equal(digest,history>=0?
+    "8bc6cdbda77e7d5211a18f96a129c0c50e720f7e4cb14a95b1b578a4d0200908":
+    "86599897d25cd59379de2ad7d25cc84dafcb9bec4381ec08d8356b4184ce9af5");
 }
 const start=html.indexOf("function update(){\n  const active=player();");
 assert.ok(start>0);

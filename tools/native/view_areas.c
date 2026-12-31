@@ -49,9 +49,15 @@ static int number(void *d, const char *s, int n) {
     drop(v);
     return ok;
 }
+static unsigned area_count(unsigned full) {
+#ifdef ZQ_EXTENDED_VIEWS
+    if (full >= 1920) return 9;
+#endif
+    return zq_wide_width(full) ? 3 : 2;
+}
 static void *adjacent(unsigned index, unsigned full) {
     void *a = array();
-    unsigned count = zq_wide_width(full) ? 3 : 2;
+    unsigned count = area_count(full);
     for (unsigned i = 0; a && i < count; i++) {
         if (i == index) continue;
         void *n = CFNumberCreateInt64(i);
@@ -78,6 +84,20 @@ static int append_area(void *areas, int width, int height) {
     return ok;
 }
 
+#ifdef ZQ_EXTENDED_VIEWS
+static unsigned area_height(const unsigned short *r, unsigned h) {
+    return r[1] < h ? r[1] : h;
+}
+static int append_views(void *areas,unsigned full,unsigned h) {
+    const unsigned short (*table)[2]=zq_layout(h);
+    if (!table) return append_area(areas,full,h) &&
+        append_area(areas,zq_secondary_width(full),full == 1184 ? 666 : h);
+    for (unsigned i=0;i<area_count(full);i++)
+        if (!append_area(areas,table[i][0],area_height(table[i],h))) return 0;
+    return 1;
+}
+#endif
+
 /* High half holds the negotiated height. Low half is the query result. */
 void zq_declare_areas(void *info) {
     __atomic_store_n(zq_view_ready(), 0, __ATOMIC_RELEASE);
@@ -88,7 +108,11 @@ void zq_declare_areas(void *info) {
         get(d, "viewAreas") || get(d, "initialViewArea") || get(d, "adjacentViewAreas")) return;
     /* A silent-session restart deliberately changes the height by two. */
     long long height = integer(d, "heightPixels");
+#ifdef ZQ_EXTENDED_VIEWS
+    if (height < 718 || height > 1620) return;
+#else
     if (height < 718 || height > 1440) return;
+#endif
     unsigned full = zq_full_width(height);
     if (!full || integer(d, "widthPixels") != full) return;
     /* Stock 1S70 does not label the main display. Do not relabel other displays. */
@@ -97,10 +121,15 @@ void zq_declare_areas(void *info) {
      * to the display and all area rectangles share its UUID. */
     void *areas = array(), *adj = adjacent(0,full), *initial = CFNumberCreateInt64(0);
     void *vk = str("viewAreas"), *ik = str("initialViewArea"), *ak = str("adjacentViewAreas");
-    if (areas && adj && initial && vk && ik && ak && append_area(areas, full, height) &&
+    if (areas && adj && initial && vk && ik && ak &&
+#ifdef ZQ_EXTENDED_VIEWS
+        append_views(areas,full,height) && CFArrayGetCount(areas)==(long)area_count(full) &&
+#else
+        append_area(areas, full, height) &&
         append_area(areas, zq_secondary_width(full), full == 1184 ? 666 : height) &&
         (!zq_wide_width(full) || append_area(areas, zq_wide_width(full), zq_wide_height(full))) &&
         CFArrayGetCount(areas) == (zq_wide_width(full) ? 3 : 2) &&
+#endif
         put(d, "viewAreaTransitionControl", *zq_cf_true())) {
         CFDictionarySetValue(d, vk, areas);
         CFDictionarySetValue(d, ik, initial);
@@ -131,6 +160,15 @@ void zq_area_config(const unsigned *header) {
     unsigned side = zq_secondary_width(full), wide = zq_wide_width(full);
     unsigned result = 1;
     if (header[4] == width && header[5] == height && !header[8] && !header[9]) {
+#ifdef ZQ_EXTENDED_VIEWS
+        const unsigned short (*table)[2]=zq_layout(h);
+        if (table) {
+            for (unsigned i=0;i<area_count(full);i++)
+                if (header[10]==pixel_bits(table[i][0]) &&
+                    header[11]==pixel_bits(area_height(table[i],h)))
+                    result = i==0 ? 0 : i<=2 ? table[i][0] : 0x4000u+i;
+        } else
+#endif
         if (full == 1184) {
             if (header[10] == width && header[11] == pixel_bits(666)) result = 666;
             if (header[10] == width && header[11] == height) result = h;
@@ -152,9 +190,17 @@ int zq_switch_area(void *session, unsigned index) {
     if (!session || !seen) return -2;
     if (index == 3) return (int)(seen & 0xffff);
     unsigned full = zq_full_width(seen >> 16);
+#ifdef ZQ_EXTENDED_VIEWS
+    if (index>3) index--; // operation 3 is reserved for queries
+    if (!full || index >= area_count(full)) return -2;
+    const unsigned short (*table)[2]=zq_layout(seen >> 16);
+    unsigned target = table ? (index==0 ? 0 : index<=2 ? table[index][0] : 0x4000u+index) :
+        full==1184 ? (index ? 666 : seen >> 16) : index ? zq_secondary_width(full) : 0;
+#else
     if (!full || index > 2 || (index == 2 && !zq_wide_width(full))) return -2;
     unsigned target = full == 1184 ? (index ? 666 : seen >> 16) :
                       index == 2 ? zq_wide_width(full) : index ? zq_secondary_width(full) : 0;
+#endif
     if ((seen & 0xffff) != target) {
         unsigned pending = (seen & 0xffff0000) | 1;
         __atomic_compare_exchange_n(state, &seen, pending, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);

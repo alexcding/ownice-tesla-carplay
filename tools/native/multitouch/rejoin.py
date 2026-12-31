@@ -12,9 +12,17 @@ PLAYER = HERE.parents[2]/'player'
 def settings(data):
     start = b'  function closestArea('
     end = b'  for (const profile of DISPLAYS)'
-    source = (PLAYER/'zq-settings.js').read_bytes()
+    source = b'''  function closestArea(w,h) {
+    // The geometric mean is where both rectangles fill equal viewport area.
+    const ratio = w/h, middle = this.wide.w/this.wide.h;
+    if (ratio >= Math.sqrt(middle * this.w/this.h)) return 0;
+    // Preserve the full grid height in the default Tesla side window.
+    if (this.key === "auto" && ratio <= 4/3) return 1;
+    return ratio < Math.sqrt(middle * this.side/this.h) ? 1 : 2;
+  }
+'''
     result = once(data, data[data.index(start):data.index(end)],
-                  source[source.index(start):source.index(end)])
+                  source)
     run(['node','--check'],input=result,check=True)
     return result
 
@@ -23,7 +31,10 @@ def player(data):
     check(sha(data)=='55c5f2e5bc33f5345e4d3822a8b38fce5a8b0fe1b4d21f681e04d8137693ed47')
     old = data[data.index(b'// Included only in the experimental'):data.index(b'const zqAreas=')]
     check(sha(old)=='5ba0ab8f6d87a14cc0c402de93fb23c9a8a9dc4466025aa62d7a070a914f7204')
-    data = once(data,old,(PLAYER/'view-areas.js').read_bytes())
+    # Preserve the three-area input used by lean and later pinned deltas.
+    controller = (HERE/'rejoin-views.js').read_bytes()
+    check(sha(controller)=='e6de527ae94d8ed649152233ce9f2927950db06505ab4beb225885b6c5b24ace')
+    data = once(data,old,controller)
     data = once(data,b'e.onmessage=_=>{te("ctrlWs message",_.data)',
                 b'e.onmessage=_=>{zqHealth.received(e,performance.now());te("ctrlWs message",_.data)')
     data = once(data,b'wn>3&&(wt(),wn=0)',b'(wn>3&&wt(),wn=0)')

@@ -11,10 +11,25 @@ WEB=HERE.parents[1]/'cast_device'
 PLAYER=HERE.parents[2]/'player'
 
 
+def historical_network():
+    # The playback deadline belongs after the pinned recovery build.
+    data=(WEB/'network.js').read_bytes()
+    block=between(data,b"            // Both attempts share one budget",b"            if(pin &&")
+    data=once(data,block,b'''            try{await video.play()}catch(e){
+              if(e.name!=="NotAllowedError" || active!==item) throw e;
+              item.autoplayMuted=true;
+              item.applyMute();
+              await video.play();
+            }
+''')
+    check(sha(data)=='43ac48bc82b86d795b327f2ec95362907b49fa5d9c1b7fb6fcefd8f194220826')
+    return data
+
+
 def home(data):
     prior=between(data,b'// Do not contact the local service',b'// Log only known state names')
     check(sha(prior.rstrip()+b'\n')=='f0591bd7bd3cf4ac590a071ed9a7acfbecaac122792c6728d74cc39eecd37bb9')
-    data=once(data,prior,(WEB/'network.js').read_bytes()+b'\n')
+    data=once(data,prior,historical_network()+b'\n')
     run(['node','--check'],input=data.split(b'<script>')[1].split(b'</script>')[0],check=True)
     out=WORK/'recovery.html'
     out.write_bytes(data)

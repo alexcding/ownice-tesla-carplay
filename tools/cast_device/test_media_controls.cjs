@@ -3,14 +3,14 @@ const assert=require("node:assert/strict");
 const fs=require("node:fs");
 const src=fs.readFileSync(process.argv[2]||__dirname+"/network.js","utf8");
 const section=(a,b)=>src.slice(src.indexOf(a),src.indexOf(b,src.indexOf(a)));
-const create=Function("localMode","document","AudioContext","deny","performance",`
+const create=Function("localMode","document","AudioContext","deny","performance","clock",`
   const stage={},sound={hidden:true},pin={},signal={aborted:false,addEventListener(){}};
-  const setTimeout=()=>1,clearTimeout=()=>{};
+  const setTimeout=clock?.setTimeout??(()=>1),clearTimeout=clock?.clearTimeout??(()=>{});
   ${section("function createReceiverOutput()","const receiverOutput=")}
   const receiverOutput=createReceiverOutput();
   let active;
   function toggleOverlay(){}
-  function show(){}
+  function show(){clock?.show()}
   function hide(){active=null}
   async function waitFor(video){
     await Promise.resolve();
@@ -195,5 +195,48 @@ async function startup(mode){
     signal.aborted=++i===steps.length;
   },signal);
 }
-Promise.all([check("dlna"),check("cast"),check("dlna",true),...["dlna","auto","cast"].map(startup)])
+async function stalledPlay(mutedRetry){
+  let expire,resolvePlay,timers=0,shown=0,attempts=0,removed=false;
+  const clock={
+    setTimeout(fn,ms){assert.ok(ms>0 && ms<5000);expire=fn;return ++timers},
+    clearTimeout(){expire=null},show(){shown++}
+  };
+  const video={
+    paused:true,load(){},removeAttribute(){},remove(){removed=true},setAttribute(){},
+    pause(){this.paused=true},
+    play(){
+      attempts++;
+      if(mutedRetry && !this.muted)return Promise.reject({name:"NotAllowedError"});
+      this.paused=false;
+      queueMicrotask(()=>expire());
+      return new Promise(resolve=>{resolvePlay=resolve});
+    }
+  };
+  class Context{
+    state="running";
+    addEventListener(){}
+    removeEventListener(){}
+    createMediaElementSource(){return {connect(){},disconnect(){}}}
+  }
+  const {commands,signal,receiverOutput}=create("dlna",{
+    createElement:()=>video,getElementById:()=>null
+  },Context,false,performance,clock);
+  const actions=["load","play","stop"];
+  let i=0;
+  await commands(async(path,options)=>{
+    if(!options)return {json:async()=>({id:i,action:actions[i]})};
+    assert.equal(JSON.parse(options.body).state,["PAUSED","ERROR","IDLE"][i]);
+    signal.aborted=++i===actions.length;
+  },signal);
+  assert.equal(timers,1);
+  assert.equal(expire,null);
+  assert.equal(attempts,mutedRetry?2:1);
+  resolvePlay();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(video.paused && removed && !receiverOutput.casting);
+  assert.equal(shown,0);
+}
+const deadlineTests=src.includes('Error("Playback timeout")')?[stalledPlay(false),stalledPlay(true)]:[];
+if(!process.argv[2])assert.equal(deadlineTests.length,2);
+Promise.all([...deadlineTests,check("dlna"),check("cast"),check("dlna",true),...["dlna","auto","cast"].map(startup)])
   .then(()=>console.log("Web Audio reuse, direct fallback, seek, startup repeats, autoplay, mute and volume passed"));

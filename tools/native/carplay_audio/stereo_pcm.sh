@@ -4,6 +4,7 @@ src=$(cd "$(dirname "$0")" && pwd)
 cd "$src/../../../build/carplay-audio"
 out=stereo-pcm
 case "${1:-}" in
+    --rate-events) out=rate-events; set -- -DOWNICE_TWO_CHANNEL -DOWNICE_RATE_EVENTS ;;
     --two-channel) out=two-channel; set -- -DOWNICE_TWO_CHANNEL ;;
     '') set -- ;;
     *) exit 2 ;;

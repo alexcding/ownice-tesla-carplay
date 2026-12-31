@@ -3,12 +3,14 @@
 // It does not prove which rectangle iOS drew.
 function createViewAreas({ready, send, submitted, refresh, report, viewProfile}) {
   let timer, generation = 0, current = null, requested = null;
+  let queued = false, inFlight = false;
   let profile, sourceHeight, lastSwitch = -Infinity;
   let counter = Math.floor(Math.random() * 16384);
   let source = "waiting";
   const valid = id => generation === id && ready() && !document.hidden;
   function reset() {
     clearTimeout(timer);
+    queued = inFlight = false;
     generation++;
     current = requested = null;
     lastSwitch = -Infinity;
@@ -19,33 +21,44 @@ function createViewAreas({ready, send, submitted, refresh, report, viewProfile})
   function schedule(width, height) {
     if (source === "waiting" || source === "unsupported" || width < 320 || height < 240) return;
     const index = profile.area(width, height);
-    if (requested === index) return;
+    // Debounce the last event, even if it selects the same pending area.
+    // Once sent, keep polling instead of issuing the switch again.
+    if (requested === index && !queued) return;
     const initial = requested === null && lastSwitch === -Infinity;
     clearTimeout(timer);
-    requested = index;
     const id = ++generation;
-    // Restore both canvas and touch bounds immediately. A hidden tab or
-    // transient loss of readiness may interrupt polling after submission.
-    if (current && current !== index) {
-      current = null;
-      if (source === "attached") refresh(false);
+    if (queued && !inFlight && current === index) {
+      queued = false;
+      requested = current;
+      return;
     }
+    queued = true;
+    requested = index;
+    // If a previous command was already sent, its result may still arrive.
+    // Preserve the visible rectangle but do not cancel a compensating switch.
     const deadline = performance.now() + 12000;
     function unconfirmed(message) {
-      requested = null;
+      queued = inFlight = false;
+      requested = current = null;
       report(message);
+      if (source === "attached") refresh(false);
     }
     async function submit() {
       if (id !== generation) return;
       if (!valid(id)) {
         if (performance.now() < deadline) timer = setTimeout(submit, 120);
-        else requested = null;
+        else unconfirmed("Layout unconfirmed");
         return;
       }
-      let word = 0x5a000000 + ((++counter & 16383) << 9) + (index === 2 ? 0x800000 : index << 8);
+      queued = false;
+      inFlight = true;
+      // Extended receivers use bits 19..21 of operation 2 for the area.
+      // Keep a separate ten-bit sequence number for matching late replies.
+      const operation = index < 2 ? index << 8 : 0x800000 | ((index-2) << 19);
+      let word = 0x5a000000 + ((++counter & 1023) << 9) + operation;
       // The two-bit operation is split between bits 23 and 8. Operation
       // 3 is the read-only phone configuration query for any area.
-      const expected = index === 2 ? profile.wide.w : profile.side;
+      const expected = index > 2 ? 0x4000+index : index === 2 ? profile.wide.w : profile.side;
       let querying = false;
       const name = index ? "Side" : "Full";
       report(name + " requested");
@@ -81,7 +94,7 @@ function createViewAreas({ready, send, submitted, refresh, report, viewProfile})
           }
           if (querying && code !== expected) {
             // iOS can report the previous side rectangle during a switch.
-            const pending = code === 1 || code === profile.side || code === profile.wide?.w;
+            const pending = code === 0 || (code >= 0x4003 && code <= 0x4008) || code === 1 || code === profile.side || code === profile.wide?.w;
             if (pending && attempt + 1 < waits.length) { send(word); continue; }
             unconfirmed(name + " unconfirmed");
             return;
@@ -90,6 +103,7 @@ function createViewAreas({ready, send, submitted, refresh, report, viewProfile})
             unconfirmed(name + " rejected " + (code | 0));
             return;
           }
+          inFlight = false;
           current = index;
           report(name + (querying ? " confirmed" : " submitted"));
           if (source === "attached") refresh();
@@ -130,10 +144,12 @@ function createViewAreas({ready, send, submitted, refresh, report, viewProfile})
     },
     width(w) {
       if (source !== "attached" || !current) return w;
+      if (profile.areas) return profile.areas[current][0];
       return current === 2 ? profile.wide.w : profile.side;
     },
     height(h) {
       if (source !== "attached" || !current) return h;
+      if (profile.areas) return Math.min(h,profile.areas[current][1]);
       return current === 2 ? profile.wide.h : h;
     }
   };

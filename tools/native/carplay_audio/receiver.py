@@ -29,15 +29,19 @@ def check(ok):
     if not ok:
         raise ValueError("Unexpected BOX_1189B CarPlay library or build layout")
 
-def build():
+def build(extended=None, output=OUT):
     check(sha(BASE.read_bytes())=="d978a99d2d23589ca11393032c99cbe3c5fa6e2c4a94994f5b27cb717b082a7d")
     check(sha(CORE.read_bytes())=="454c697fd9ec9142babc310044807c64bbca496a66ad3676036e54b1676f1c30")
     with ZipFile(BASE) as z:
         orig=z.read(AIR)
     check(sha(orig)=="25f0c19c6de90890146f05b7323c88d7279b05469f75c8d945cdb71bf61a4f11")
+    if extended is not None:
+        check(sha(extended)=="5ee7c9ad12278b4e9649a0aeaa2ba319e007e23b380b3eb90862d0e1d8632737")
+        orig=extended
+    size=3732 if extended is not None else 3304
     e=ELF(orig)
     rw,rx=e.ph[2],e.ph[4]
-    check(rx==[1,262144,393216,393216,3304,3304,5,65536])
+    check(rx==[1,262144,393216,393216,size,size,5,65536])
     check(rw==[1,203116,268652,268652,4012,98760,6,65536])
     # One 32-bit data relocation for the new DSO's public audio entry.
     # Leave every original import, PLT entry and relocation in place.
@@ -53,7 +57,7 @@ def build():
         va=put(data)
         e.sections[name][3:6]=[va,va-0x20000,len(data)]
         return va
-    base=0x60000+3304
+    base=0x60000+size
     config=f"""audio_import = {slot};
 serializer = 0xf3d9;
 serialize_call = 0xf3d9;
@@ -126,8 +130,9 @@ SECTIONS {{
     check(result.symbols(".dynsym")[-1][0]=="ownice_carplay_audio103")
     check(result.section(".rel.dyn")[:-8]==ELF(orig).section(".rel.dyn"))
     check(not any(p[0]==1 and p[6]&3==3 for p in result.ph))
-    (OUT/"libAirPlay.so").write_bytes(image)
-    print("oc28 audio receiver",sha(image))
+    (output/"libAirPlay.so").write_bytes(image)
+    return bytes(image)
+
 
 if __name__=="__main__":
-    build()
+    print("oc28 audio receiver",sha(build()))
