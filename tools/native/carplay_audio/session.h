@@ -33,8 +33,11 @@ Status control(Receiver *r, const char *method, plist_t request, plist_t respons
 Result receive(Receiver *r); // nonblocking, bounded by one complete record per call
 Result output(Receiver *r, uint64_t now, Output *out,bool direct=false);
 bool active(const Receiver *r);
+uint32_t generation(const Receiver *r);
 unsigned queued(const Receiver *r);
+unsigned intakeBudget(const Receiver *r);
 unsigned retirement(const Receiver *r);
+unsigned rejectedSize(const Receiver *r);
 unsigned takeMarkers(Receiver *r);
 unsigned takeSkip(Receiver *r);
 unsigned waitState(const Receiver *r);

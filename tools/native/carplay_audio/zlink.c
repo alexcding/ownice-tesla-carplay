@@ -19,7 +19,7 @@ struct Output103 zlink103_output(struct Zlink103 *route){
     if(!route || !route->send || route->channels<2 || route->max_packet<Stereo103)
         return (struct Output103){0};
     unsigned width=route->channels>=6 && route->max_packet>=Surround103?6:2;
-    return (struct Output103){width,write_main,route,NULL,1};
+    return (struct Output103){.channels=width,.write=write_main,.context=route,.forward_aac=1};
 }
 
 struct Server103 *zlink103_open(struct Zlink103 *route,void *zlink,void *airplay,

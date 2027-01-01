@@ -1,0 +1,17 @@
+--- session_health.js
++++ session_health.js
+@@ -67,3 +67,3 @@
+         delivered=false;
+-        let boundary=false, replacing=false;
++        let boundary=false;
+         for(const line of text.slice(at>cursor?0:at,cursor).split("\n")){
+@@ -71,7 +71,4 @@
+           // after a boundary can still be missing its first packet.
+-          // An accepted media teardown retires the previous track's
+-          // receipt even when its replacement arrives in this same read.
+-          if(/^TEARDOWN 1 /.test(line))replacing=true;
+-          if((!playedSinceRead || replacing) && /^media 1 /.test(line))pending=started;
+-          if((!playedSinceRead || replacing || boundary) && /^music-play 1 /.test(line))pending=started;
++          if(!playedSinceRead && /^media 1 /.test(line))pending=started;
++          if((!playedSinceRead || boundary) && /^music-play 1 /.test(line))pending=started;
+           // A sender can report success with no display attached. Only

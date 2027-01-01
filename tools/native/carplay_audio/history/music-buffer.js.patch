@@ -1,0 +1,57 @@
+--- music-buffer.js
++++ music-buffer.js
+@@ -2,5 +2,5 @@
+ // media clock intact. Adapt only at a boundary or after the queue runs dry.
+-function createPlayoutTarget(initial=96){
++function createPlayoutTarget(){
+   const recent=new Uint16Array(40);
+-  let slot=0,count=0,goal=initial,start=null,base,minimum,maximum;
++  let slot=0,count=0,goal=96,start=null,base,minimum,maximum;
+   function boundary(){start=null}
+@@ -29,3 +29,3 @@
+     }
+-    goal=Math.max(count>=20?second:first,count<8?Math.min(initial,96):64,goal-4);
++    goal=Math.max(count>=20?second:first,count<8?96:64,goal-4);
+     start=frame;base=frame+1024;maximum=minimum=0;
+@@ -40,5 +40,5 @@
+   class StereoQueue extends AudioWorkletProcessor {
+-    constructor(options){
++    constructor(){
+       super();
+-      this.target=createPlayoutTarget(options?.processorOptions?.targetMs);
++      this.target=createPlayoutTarget();
+       this.left=new Float32Array(65536);
+@@ -75,4 +75,3 @@
+         // Otherwise preload against a fixed deadline, even for a short tail.
+-        this.joining=after>currentFrame;
+-        this.start=this.joining?after:currentFrame+this.target.ms*48;
++        this.start=after>currentFrame?after:currentFrame+this.target.ms*48;
+       }
+@@ -82,6 +81,2 @@
+       this.write+=1024;
+-      // A burst can already contain the entire preroll. Never overlap
+-      // the scheduled fallback or move a deadline once playback starts.
+-      if(!this.joining && currentFrame<this.start && this.write-this.read>=this.target.ms*48)
+-        this.start=currentFrame;
+       this.peak=Math.max(this.peak,this.write-this.read);
+@@ -120,3 +115,3 @@
+   if(ctx.sampleRate!==48000 || !ctx.audioWorklet || typeof AudioWorkletNode!=="function")return;
+-  let ready=false,node,failed=false,learnedAt=-Infinity,learnedMs;
++  let ready=false,node,failed=false;
+   async function load(){
+@@ -146,13 +141,6 @@
+       if(!node){
+-        // Idle disconnects the node. Reuse only a recent estimate on this
+-        // same output, including increased headroom after a network stall.
+-        const targetMs=performance.now()-learnedAt<15000?learnedMs:96;
+         node=new AudioWorkletNode(ctx,"ownice-s24-v1",
+-          {numberOfInputs:0,numberOfOutputs:1,outputChannelCount:[2],processorOptions:{targetMs}});
++          {numberOfInputs:0,numberOfOutputs:1,outputChannelCount:[2]});
+         node.onprocessorerror=fail;
+-        node.port.onmessage=({data})=>{
+-          learnedAt=performance.now();
+-          learnedMs=data.targetMs;
+-          Object.assign(stats,data);
+-        };
++        node.port.onmessage=({data})=>Object.assign(stats,data);
+         node.connect(ctx.destination);

@@ -1,0 +1,106 @@
+--- network.js
++++ network.js
+@@ -1,2 +1,30 @@
+ // Do not contact the local service until the owner opts in.
++// Home owns the output so a CarPlay reconnect cannot close the cast's graph.
++function createReceiverOutput(){
++  let context,attached;
++  const sources=new WeakMap();
++  function get(){
++    return context??=new AudioContext({latencyHint:"interactive"});
++  }
++  function detach(video){
++    if(attached!==video)return;
++    sources.get(video).disconnect();
++    attached=null;
++  }
++  function attach(video){
++    const ctx=get();
++    let source=sources.get(video);
++    if(!source){
++      source=ctx.createMediaElementSource(video);
++      sources.set(video,source);
++    }
++    if(attached!==video){
++      source.connect(ctx.destination);
++      attached=video;
++    }
++    return ctx;
++  }
++  return {get,attach,detach,get casting(){return !!attached}};
++}
++const receiverOutput=window.owniceOutput=createReceiverOutput();
+ const network=(()=>{
+@@ -252,3 +280,3 @@
+     // Keep the same media element after a gesture grants it audio playback.
+-    let volume=100,muted=false,playerVideo;
++    let volume=100,muted=false,playerVideo,directVideo;
+     while(!signal.aborted){
+@@ -275,13 +303,8 @@
+           item?.close(true);
+-          video=playerVideo??=document.createElement("video");
+-          video.playsInline=true;
+-          video.volume=volume/100;video.muted=muted;
+-          video.preload="auto";
+-          if(!pin)video.crossOrigin="anonymous";
+-          else video.setAttribute("referrerpolicy","no-referrer");
+-          const current=item=active={video,autoplayMuted:false,applyMute(){
++          const current=item=active={autoplayMuted:false,applyMute(){
+             video.muted=muted || this.autoplayMuted;
+-            sound.hidden=!this.autoplayMuted || muted || !volume;
++            const blocked=this.ctx && this.ctx.state!=="running";
++            sound.hidden=!(blocked || this.autoplayMuted) || muted || !volume;
+           },unlockAudio(){
+-            if(!this.autoplayMuted)return;
++            if(this.ctx && this.ctx.state!=="running")this.ctx.resume().catch(()=>{});
+             this.autoplayMuted=false;
+@@ -291,2 +314,4 @@
+             sound.hidden=true;
++            current.ctx?.removeEventListener("statechange",refresh);
++            receiverOutput.detach(video);
+             video.onended=video.onerror=null;
+@@ -295,2 +320,34 @@
+           }};
++          function refresh(){
++            if(active===current)current.applyMute();
++          }
++          async function load(direct){
++            // An element bound to Web Audio can never revert to direct output.
++            video=current.video=direct?(directVideo??=document.createElement("video")):
++              (playerVideo??=document.createElement("video"));
++            video.playsInline=true;
++            video.volume=volume/100;video.muted=muted;
++            video.preload="auto";
++            if(!direct)video.crossOrigin="anonymous";
++            if(pin)video.setAttribute("referrerpolicy","no-referrer");
++            const ready=waitFor(video,"loadeddata");
++            video.src=url;
++            await ready;
++          }
++          try{
++            await load(false);
++            if(current!==active)return;
++            current.ctx=receiverOutput.attach(video);
++            current.ctx.addEventListener("statechange",refresh);
++          }catch(error){
++            if(current!==active)return;
++            // A CDN may permit playback but deny CORS. Never route an
++            // opaque response through Web Audio, which would silence it.
++            if(!pin || (!video.error && video.readyState<2))throw error;
++            receiverOutput.detach(video);
++            video.removeAttribute("src");video.load();
++            await load(true);
++            if(current!==active)return;
++          }
++          video.setAttribute("aria-label",current.ctx?"Cast video · Web Audio":"Cast video · Direct audio");
+           video.onended=current.close;
+@@ -300,7 +357,6 @@
+           };
+-          const ready=waitFor(video,"loadeddata");
+-          video.src=url;
+-          await ready;
+         }else if(video){
+           if(action==="play"){
++            if(item.ctx && item.ctx.state!=="running")item.ctx.resume().catch(()=>{});
++            item.applyMute();
+             try{await video.play()}catch(e){

@@ -1,0 +1,17 @@
+--- music-buffer.js
++++ music-buffer.js
+@@ -74,9 +74,8 @@
+       const queued=this.write-this.read+1024;
+-      const overflow=queued>keep+20*1024;
+-      if(overflow)this.overflows++;
+-      if((overflow || currentFrame<this.recoverUntil) && queued>keep){
++      if(queued>keep+20*1024){
++        this.overflows++;
++        this.recoverUntil=currentFrame+4800;
++      }
++      if(currentFrame<this.recoverUntil && queued>keep){
+         this.read=this.write+1024-keep;
+-        // Only trim packets arriving in the same fast catch-up burst.
+-        // Half a packet of quiet ends recovery before a normal batch.
+-        this.recoverUntil=currentFrame+512;
+         this.target.boundary();

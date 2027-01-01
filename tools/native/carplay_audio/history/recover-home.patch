@@ -1,16 +1,22 @@
 --- recover_home.js
 +++ recover_home.js
-@@ -3,5 +3,5 @@
- function refreshSound(){
+@@ -4,3 +4,3 @@
    const w=frame.contentWindow,health=w?.carAudioHealth?.();
 -  const show=!!health?.live && !casting();
 +  const show=!!health?.live && !music.active && !casting() && carAudio.value==="receiver";
    $("#ac-sound-actions").hidden=soundState.hidden=!show;
-   if(!show)return;
-@@ -17,5 +17,5 @@
- }
+@@ -9,2 +9,3 @@
+   const receiving=w.readAudioRate?.()!=null;
++  const peak=w.carAudioStats?.peakDb;
+   const state=health.socket!==1?(health.socket===0?"Connecting audio…":"Audio disconnected"):
+@@ -12,3 +13,4 @@
+     health.state!=="running"?"Receiving audio · tap to resume":
+-    "Receiving CarPlay audio";
++    peak==null?"Receiving packets · waiting for decoded audio":
++    peak===-200?"Browser audio · silent samples":"Browser audio · peak "+peak+" dBFS";
+   if(soundState.textContent!==state)soundState.textContent=state;
+@@ -16,3 +18,3 @@
  restoreSound.onclick=event=>{
 -  if(!event.isTrusted || restoreSound.disabled || casting())return;
 +  if(!event.isTrusted || restoreSound.disabled || music.active || casting())return;
    if(frame.contentWindow?.reconnectCarAudio?.()){
-     retryUntil=performance.now()+2500;

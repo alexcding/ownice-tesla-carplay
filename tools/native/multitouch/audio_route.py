@@ -5,18 +5,19 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from overlay import HERE, MAIN, WORK, check, once, player_update, sha
-from historical import reader
+from historical import active_reader, reader
 from cast_device.continuity import track_route
 
 
 def active_route(main):
     web = HERE.parents[1]/'cast_device'
     main = track_route(main.decode()).encode()
-    main = once(main, reader('guidance'), (web/'carplay-audio.js').read_bytes())
+    main = once(main, reader('guidance'), active_reader())
     start = main.index(b'// Only retry an unexpected close.')
     previous = main[start:main.index(b'function Zo(){',start)]
     check(sha(previous)=='42f6cbe65127ca51e220cd3c3f8f3d5d685f59cb0ecaf5156cf22b53b2b3a570')
     main = once(main, previous, (web/'recover_audio.js').read_bytes())
+    check(sha(main)=='73459d985f0c0a15b10de47d9fd248bdbb369528f3ffe20c6d21f4ff79f1a0c7')
     run(['node','--input-type=module','--check'],input=main,check=True)
     WORK.mkdir(exist_ok=True)
     output = WORK/'active-route.js'

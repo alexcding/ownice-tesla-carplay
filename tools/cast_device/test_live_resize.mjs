@@ -48,6 +48,46 @@ function sample(){
 const resize=(width,height)=>call("Emulation.setDeviceMetricsOverride",{width,height,deviceScaleFactor:1,mobile:false});
 let first, opens=0, inits=0;
 const expanded=process.argv.includes("--expanded");
+const music=process.argv.includes("--music");
+// --music uses the same installed player and a live phone playing music.
+// Avoid Network.enable here: copying video frames via CDP skews audio timing.
+async function verifyMusic(){
+  let start,firstFrame,last,low=Infinity,high=0;
+  const deadline=Date.now()+45000;
+  while(start?Date.now()-start<60000:Date.now()<deadline){
+    await wait(1000);
+    const response=await call("Runtime.evaluate",{returnByValue:true,expression:`(()=>{
+      const w=document.querySelector("#screen")?.contentWindow,a=w?.carAudioStats;
+      return {route:w?.carAudioOnPhone,video:w?.__zq?.decoded??w?.__zq?.stats?.size,
+        kbps:w?.readAudioRate?.(),output:w?.carAudioOutput?.rate,
+        state:a&&window.owniceOutput?.get().state,...a};
+    })()`});
+    const s=response.result.value;
+    if(!s)continue;
+    if(!start || Date.now()-last>=4900){
+      console.log(JSON.stringify(s));
+      last=Date.now();
+    }
+    if(s.state==="suspended" && !start){
+      await call("Runtime.evaluate",{userGesture:true,expression:"window.owniceOutput.get().resume()"});
+      continue;
+    }
+    assert.ok(!s.workletErrors,"worklet failed");
+    if(!start && !s.rendered)continue;
+    assert.equal(s.renderer,"worklet");
+    assert.equal(s.state,"running");
+    assert.deepEqual([s.bits,s.channels,s.sourceRate,s.output],[24,2,48000,48000]);
+    assert.equal(s.underruns,0);
+    assert.equal(s.resets,0);
+    start??=Date.now();
+    firstFrame??=s.rendered;
+    low=Math.min(low,s.leadMs);
+    high=Math.max(high,s.leadMs);
+    assert.ok(s.rendered-firstFrame>=(Date.now()-start-900)*48,"render clock stalled");
+  }
+  assert.ok(start,"No live 24-bit music rendered");
+  console.log("60 seconds of stereo playback, sampled queue range",low,high,"ms");
+}
 const layouts=new Map([[920,[1296,1296]],[1200,[1728,1296]],[1350,[1920,1280]],
   [1440,[2064,1290]],[1600,[2304,1296]],[1700,[2304,1152]],[1680,[2240,960]],
   [1184,[1424,1106]],[850,[1408,1296]]]);
@@ -123,7 +163,7 @@ try{
   });
   const {targetId}=await call("Target.createTarget",{url:"about:blank"});
   ({sessionId}=await call("Target.attachToTarget",{targetId,flatten:true}));
-  await call("Network.enable");
+  if(!music)await call("Network.enable");
   if(expanded){
     // Set the requested profile in this isolated test origin before INIT.
     await call("Page.enable");
@@ -134,6 +174,18 @@ try{
   }
   await resize(1184,920);
   await call("Page.navigate",{url:"https://www.zbox.link/cast.html"});
+  if(music)await verifyMusic();
+  else await verifyLayouts();
+}finally{
+  if(chrome&&chrome.exitCode===null){
+    const closed=new Promise(resolve=>chrome.once("exit",resolve));
+    chrome.kill();await closed;
+  }
+  for(const p of ports)adb("forward","--remove","tcp:"+p);
+  rmSync(profile,{recursive:true,force:true});
+}
+
+async function verifyLayouts(){
   await verify(1184,920);
   const sizes=expanded?[[920,920],[1200,900],[1350,900],[1440,900],[1600,900],
     [1700,850],[1680,720],[850,782],[1184,920]]:[[1920,1080],[1184,920]];
@@ -182,11 +234,4 @@ try{
     console.log(log);
     assert.ok(log?.visible && log.adapter && log.size && log.views && log.confirmed);
   }
-}finally{
-  if(chrome&&chrome.exitCode===null){
-    const closed=new Promise(resolve=>chrome.once("exit",resolve));
-    chrome.kill();await closed;
-  }
-  for(const p of ports)adb("forward","--remove","tcp:"+p);
-  rmSync(profile,{recursive:true,force:true});
 }

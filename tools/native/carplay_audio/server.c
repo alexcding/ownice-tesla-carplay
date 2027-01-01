@@ -60,6 +60,10 @@ static void *render(void *ctx){
                 if(seek&0x1000)s->output.event("seek-clock-reset",1);
                 if(seek&0x2000)s->output.event("seek-stale-prefix",1);
                 if(seek&0x4000)s->output.event("seek-media-reset",1);
+#ifdef OWNICE_TRACK_SWITCH
+                if(seek&0x0800)s->output.event("empty-record",1);
+                if(seek&0x8000)s->output.event("rtp-flush",1);
+#endif
             }
         }
         // Report only once per continuous stall, never log media or absolute times.
@@ -82,7 +86,14 @@ static void *render(void *ctx){
         if(rc==-1 && b.status==-1 && !b.count && !b.active &&
            !bridge_disconnected(s->bridge) && !bridge_active(s->bridge)){
             s->retired++;
+#ifdef OWNICE_ASYNC_MEDIA
+            if(s->output.discard_music)s->output.discard_music();
+#endif
             s->reason=b.generation;
+#ifdef OWNICE_TRACK_SWITCH
+            if((b.generation&255)==1 && s->output.event)
+                s->output.event((b.timestamp>>16)==4?"apap-length":"rtp-length",b.timestamp&65535);
+#endif
             continue;
         }
         // Keep delivery serialized with flush/replacement. The output must
@@ -154,6 +165,11 @@ int server103_request(struct Server103 *s,const char *method,unsigned method_len
     }
     int rc=bridge_request(s->bridge,method,method_len,resource,resource_len,
             request,host_reply,response,bridge_now(s->read_clock,s->clock));
+#ifdef OWNICE_ASYNC_MEDIA
+    // Consume only the matching control reply, before the next poll.
+    if(rc==1 && s->output.discard_music && bridge_discard_music(s->bridge))
+        s->output.discard_music();
+#endif
     if(rc==1 && bridge_active(s->bridge))pthread_cond_signal(&s->wake);
     pthread_mutex_unlock(&s->lock);
     return rc;

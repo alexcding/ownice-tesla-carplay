@@ -61,7 +61,7 @@ CAST_SERVICE='usr/z-loader/ownice-cast/dlna'
 CAST_ROOTS='usr/z-loader/ownice-cast/roots.pem'
 CAST_INIT='etc/init.d/S99ownice-cast'
 
-def make(name,src,dst,guards, *, startup_pair=None):
+def make(name,src,dst,guards, *, startup_pair=None, delta_only=False):
     paths=list(dict.fromkeys([S24,RESTORE,MAIN,PAGE,PLUGIN,MARKER,BUILD_ID_PATH,BUILD_INFO_PATH]))
     if set(WIFI).intersection(src):
         for path in WIFI:
@@ -163,6 +163,9 @@ echo "$(date '+%Y-%m-%d %H:%M:%S') install: $id verified, reboot required" >> "$
     script+='done24=1\n'
     run(['sh','-n'],input=script.encode(),check=True)
     run(['sh','-n'],input=dst[RESTORE],check=True)
+    if delta_only:
+        check(not {ZLINK,AIR}.intersection(paths))
+        dst={p:dst[p] for p in paths if p in dst}
     entries={'update.sh':script.encode(),**dst,WEBVERSION_PATH:(CUSTOM_VERSION+'\n').encode()}
     archive=OUT/(name+'.zip')
     with TemporaryDirectory(dir=OUT) as td:

@@ -13,6 +13,9 @@ struct Output103 {
     void *context;
     void (*event)(const char *,int);
     int forward_aac; // CP51 v3 stereo only. APAC still renders as CP51 v2.
+#ifdef OWNICE_ASYNC_MEDIA
+    void (*discard_music)(void);
+#endif
 };
 // Call only from the authenticated CarPlay session owner. The host retains
 // its socket, synchronized clock and output until server103_close returns.

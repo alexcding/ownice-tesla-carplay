@@ -6,20 +6,20 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from overlay import HERE, MAIN, WORK, check, once, player_update, sha
 from cast_device.build import between
+from historical import active_reader, reader, shared_network
 
 WEB = HERE.parents[1]/'cast_device'
 
 
 def carplay(main):
     check(sha(main) == '73459d985f0c0a15b10de47d9fd248bdbb369528f3ffe20c6d21f4ff79f1a0c7')
-    old = between(main, b'// The legacy BOX_1189B', b'\nconst carPCM=createCarAudio(')
-    check(sha(old) == 'b4cd3b78a79169e3fbd6074bd679e4248ebd97922ab842901a4ee7f49a7772c5')
-    main = once(main, old, (WEB/'carplay-audio.js').read_bytes())
+    main = once(main, active_reader(), reader('shared'))
+    check(sha(main) == '55c5f2e5bc33f5345e4d3822a8b38fce5a8b0fe1b4d21f681e04d8137693ed47')
     run(['node', '--input-type=module', '--check'], input=main, check=True)
     WORK.mkdir(exist_ok=True)
     out = WORK/'shared-output.js'
     out.write_bytes(main)
-    for test in ('test_guidance.cjs', 'test_recover_audio.cjs', 'test_audio_handoff.cjs'):
+    for test in ('test_guidance.cjs', 'test_recover_audio.cjs'):
         run(['node', WEB/test, out], check=True)
     return main
 
@@ -27,11 +27,14 @@ def carplay(main):
 def home(data):
     check(sha(data) == '89bc01f0eed3c4981c7e997e5cf7196f7e9e5fe606d6127b97a83ceac40bb2d8')
     old = between(data, b'// Do not contact the local service', b'// Only the fixed event names')
-    check(sha(old[:-1]) == '85b5010b7ee37e32c08f6eb0f11f7cfe345af6c614c9605d2cf860ab21cf79b0')
-    data = once(data, old, (WEB/'network.js').read_bytes()+b'\n')
+    data = once(data, old, shared_network(old[:-1])+b'\n')
+    # Before overlay.player_update refreshes audioBuild. The modern picker
+    # and frame/seek controls were added after this archived Home.
+    check(sha(data)=='8859bb6407dcc63758824a3f9bb3396e2a8f3c2d4a7e51e3bdc77d918e273660')
     out = WORK/'shared-output.html'
     out.write_bytes(data)
-    for test in ('test_receivers.cjs', 'test_media_controls.cjs', 'test_audio_check.cjs', 'test_media_check.cjs'):
+    run(['node', WEB/'test_audio_handoff.cjs', WORK/'shared-output.js', out], check=True)
+    for test in ('test_audio_check.cjs', 'test_media_check.cjs'):
         run(['node', WEB/test, out], check=True)
     return data
 

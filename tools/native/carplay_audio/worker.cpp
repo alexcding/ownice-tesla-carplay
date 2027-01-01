@@ -30,7 +30,8 @@ static int exchange(Receiver *r,const Request103 &h,const char *body) {
     if(direct || !strcmp(h.method,"poll")){
         // A full queue applies TCP backpressure. Keep every control round
         // trip bounded even if the sender fills the negotiated buffer.
-        for(unsigned i=0;i<16;i++)if(receive(r)!=Ready)break;
+        const unsigned budget=intakeBudget(r);
+        for(unsigned i=0;i<budget;i++)if(receive(r)!=Ready)break;
         Output out{};
         reply.status=output(r,h.now,&out,direct);
         if(reply.status==Ready){
@@ -39,7 +40,10 @@ static int exchange(Receiver *r,const Request103 &h,const char *body) {
         }
         reply.active=active(r);
         // The generation is only meaningful on a successful audio reply.
-        if(reply.status==Invalid && !reply.active)reply.generation=retirement(r);
+        if(reply.status==Invalid && !reply.active){
+            reply.generation=retirement(r);
+            if((reply.generation&255)==1)reply.timestamp=rejectedSize(r);
+        }
         if(reply.status==Wait){
             // No audio body on Wait. Reuse only the otherwise unused
             // metadata, keeping the existing bridge ABI unchanged.
@@ -52,6 +56,8 @@ static int exchange(Receiver *r,const Request103 &h,const char *body) {
     }
     auto req=parse(body,h.requestBytes);
     auto result=parse(body+h.requestBytes,h.responseBytes);
+    const auto before=generation(r);
+    const bool wasActive=active(r);
     reply.status=Rejected;
     if(req && result){
         if(!strcmp(h.method,"/info"))reply.status=info(r,result);
@@ -65,6 +71,10 @@ static int exchange(Receiver *r,const Request103 &h,const char *body) {
         reply.status=Rejected;reply.count=0;
     }
     reply.active=active(r);
+    // Only control replies use this field as a change flag. Determine it
+    // where the actual stream state is known, including partial flushes.
+    if(reply.status==Handled && (generation(r)!=before || (wasActive && !reply.active)))
+        reply.generation=ControlDiscard103;
     int rc=respond(reply,binary);
     plist_mem_free(binary);plist_free(req);plist_free(result);
     return rc;

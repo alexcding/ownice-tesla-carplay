@@ -144,6 +144,7 @@ def render(stock, *, carplay_audio=False):
         'if(V.value===re.AIRPLAY&&(!t||t.readyState===lt.CLOSED))Zo()}')
     if carplay_audio:
         bundle = once(bundle, 'function Zo(){',
+            (HERE/'music-buffer.js').read_text() +
             (HERE/'carplay-audio.js').read_text() +
             '\nconst carPCM=createCarAudio(()=>V.value===re.LINK);function Zo(){')
         bundle = once(bundle, 'if(R.message_id===me.AUDIO_INFO)u={bits:R.bits,channel:R.channel,sample:R.sample};',

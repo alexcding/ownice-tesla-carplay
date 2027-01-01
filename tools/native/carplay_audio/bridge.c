@@ -18,6 +18,9 @@ uint64_t bridge_now(ReadClock103 reader,void *clock){
 
 struct Bridge103 {
     int fd, active;
+#ifdef OWNICE_ASYNC_MEDIA
+    int discard_music;
+#endif
     pid_t child;
     struct Request103 route;
     void *core;
@@ -31,6 +34,9 @@ struct Bridge103 {
 
 int bridge_disconnected(const struct Bridge103 *b){return !b || b->fd<0;}
 int bridge_active(const struct Bridge103 *b){return b && b->fd>=0 && b->active;}
+#ifdef OWNICE_ASYNC_MEDIA
+int bridge_discard_music(const struct Bridge103 *b){return b->discard_music;}
+#endif
 
 void bridge_close(struct Bridge103 *b){
     if(!b)return;
@@ -134,6 +140,9 @@ int bridge_control(struct Bridge103 *b,const char *method,const void *request,
     if(buf && (!request || req) && (!original || base)){
         rc=transact(b,method,session_ns,req,base,&reply,buf,ControlLimit);
         if(rc==1){
+#ifdef OWNICE_ASYNC_MEDIA
+            b->discard_music=reply.generation==ControlDiscard103;
+#endif
             void *data=b->create(NULL,buf,reply.count);
             if(data){*response=b->decode(NULL,data,0,NULL,NULL);b->release(data);}
             if(!*response)rc=-1;

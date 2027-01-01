@@ -1,6 +1,6 @@
 // Exercise the exact installed reader with both socket orderings. No media playback.
 const fs=require("node:fs"),assert=require("node:assert/strict");
-const {reader,legacy}=require("./packaged_reader.cjs");
+const {reader,legacy,activeRoute}=require("./packaged_reader.cjs");
 const run=Function("assert",reader+`
   let now=5,idle,suspended=0,decoder;
   const window={addEventListener(){},dispatchEvent(){}};
@@ -62,8 +62,8 @@ console.log("12 media handoff cycles passed, including idle, late metadata and o
 
 // The receiver lives in Home. Dropping the inner CarPlay frame must not
 // stop or suspend a cast that is playing through the same destination.
-{
-  const network=fs.readFileSync(__dirname+"/network.js","utf8");
+if(!activeRoute){
+  const network=fs.readFileSync(process.argv[3]||__dirname+"/network.js","utf8");
   const factory=network.slice(network.indexOf("function createReceiverOutput()"),network.indexOf("const receiverOutput="));
   let contexts=0,links=0,hide;
   class Context {

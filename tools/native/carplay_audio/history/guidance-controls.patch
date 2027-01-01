@@ -1,0 +1,37 @@
+--- commands.js
++++ commands.js
+@@ -3,5 +3,3 @@
+     if(active?.audio) active.audio.play().catch(()=>{});
+-    if(active?.video){
+-      active.video.muted=false;
+-    }
++    active?.unlockAudio?.();
+   };
+@@ -24,6 +22,6 @@
+             video.volume=volume/100;
+-            video.muted=muted;
++            video.muted=muted || item.autoplayMuted;
+           }
+           result.volume=video?Math.round(video.volume*100):volume;
+-          result.mute=Number(video?video.muted:muted);
++          result.mute=Number(muted);
+         }else if(action==="load"){
+@@ -37,3 +35,7 @@
+           else video.setAttribute("referrerpolicy","no-referrer");
+-          const current=item=active={video,close(replacing=false){
++          const current=item=active={video,autoplayMuted:false,unlockAudio(){
++            if(!this.autoplayMuted)return;
++            this.autoplayMuted=false;
++            video.muted=muted;
++          },close(replacing=false){
+             video.onended=video.onerror=null;
+@@ -54,2 +56,3 @@
+               if(e.name!=="NotAllowedError") throw e;
++              item.autoplayMuted=true;
+               video.muted=true;await video.play();
+@@ -60,3 +63,4 @@
+             const ready=waitFor(video,"seeked");
+-            video.currentTime=time;
++            // Older receivers omit the zero value in their JSON command.
++            video.currentTime=time??0;
+             await ready;

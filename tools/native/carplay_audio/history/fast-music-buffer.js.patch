@@ -1,0 +1,31 @@
+--- music-buffer.js
++++ music-buffer.js
+@@ -1,3 +1,3 @@
+ // BOX_1189B delivers packed 1024-frame stereo blocks. Keep the sender's
+-// media clock intact between boundaries, starvation and transport overruns.
++// media clock intact. Adapt only at a boundary or after the queue runs dry.
+ function createPlayoutTarget(initial=96){
+@@ -57,3 +57,2 @@
+       this.read=this.write=this.nextReport=0;
+-      this.recoverUntil=0;
+       this.start=null;
+@@ -68,16 +67,7 @@
+       this.target.observe(currentFrame);
+-      // Normal USB bursts can contain 18 blocks on top of the preroll.
+-      // A stalled reader can return seconds of already-buffered packets.
+-      // Keep the newest preroll through that burst instead of replaying
+-      // the arbitrary remainder of a full ring for the rest of the song.
+-      const keep=Math.ceil(this.target.ms*48/1024)*1024;
+-      const queued=this.write-this.read+1024;
+-      if(queued>keep+20*1024){
++      if(this.write-this.read+1024>this.left.length){
++        // A stalled audio device must not replay seconds of stale music.
+         this.overflows++;
+-        this.recoverUntil=currentFrame+4800;
++        this.clear();
+       }
+-      if(currentFrame<this.recoverUntil && queued>keep){
+-        this.read=this.write+1024-keep;
+-        this.target.boundary();
+-      }
+       if(this.start===null){

@@ -272,8 +272,12 @@ for intentionally keeping the installed player files. Wi-Fi options are opt-in
 RTL8821CS, [the stock driver startup test](docs/DEVICE_REFERENCE.md#stock-driver-startup-test-2911-oc287b1e5997a5b1)
 uses `--wifi-boot-ht40 --wifi-fast-boot` on a complete HEVC build. It requests
 40 MHz before hostapd starts on every eligible boot and skips the initial AP
-shutdown. As of +28fc3ea5118c the Wi-Fi patches ignore old failure counters
-and pending markers. A failed join no longer disables the next attempt.
+shutdown. Both 40 MHz options ignore old failure counters and pending
+markers. A failed join does not disable the next 40 MHz attempt.
+Only the experimental `--wifi-ac` option counts unconnected 80 MHz boots.
+It uses `/usr/z-loader/zq-vht-attempts` for the current build and fixed
+channel. After two boots without association, the third uses stock
+802.11n. Joining from any client clears the 80 MHz attempt count.
 Keep USB recovery available when testing. Keep these
 flags separate from the runtime width workaround and other Wi-Fi options.
 Every package is versioned plain `2.9.11-ocN`. Options are

@@ -49,10 +49,18 @@ def controller(data):
     return s.encode()
 
 
-def package(name, archive, digest, previous, transform):
+def package(name, archive, digest, previous, transform, *, delta_only=False, overlays=()):
     files = (PLUGIN,S24,RESTORE,MAIN,PAGE,CAST,VIDEO_JS,SETTINGS_JS,ZLINK,AIR)
     with checked(OUT/archive, digest) as z:
         old = {p:z.read(p) for p in (*files,BUILD_ID_PATH,BUILD_INFO_PATH,MARKER,LOGGER,CAST_INIT)}
+    for filename, expected in overlays:
+        # Reconstruct the installed state in memory from a pinned partial update.
+        check(delta_only)
+        with checked(OUT/filename, expected) as z:
+            paths = set(z.namelist())
+            check(not {ZLINK,AIR}.intersection(paths))
+            for p in old.keys() & paths:
+                old[p] = z.read(p)
     check(old[BUILD_ID_PATH].strip() == previous)
     with checked(OUT/'install-103.zip','71ebe101f599a61040c0e07731fc400a0c1c491333585fee9b230d7e829a2cb4') as z:
         native = [line.split()[1] for line in z.read(NATIVE_META+'/native.list').decode().splitlines()]
@@ -60,13 +68,15 @@ def package(name, archive, digest, previous, transform):
     new = dict(old)
     transform(old,new)
     opts = old[BUILD_INFO_PATH].decode().split('options: ')[1].strip()+','+name
-    identity = build_identity(CUSTOM_VERSION,{p:(new[p],0o644) for p in files},opts)
+    identity_files=files+(LOGGER,) if delta_only else files
+    identity = build_identity(CUSTOM_VERSION,{p:(new[p],0o644) for p in identity_files},opts)
     new.update({p:b.encode() for p,(b,_) in identity.items()})
     current = new[BUILD_ID_PATH].strip()
     for p,n in ((LOGGER,2),(CAST_INIT,1),(MARKER,2)):
-        check(old[p].count(previous)==n)
-        new[p] = old[p].replace(previous,current)
-    verify(old,new,make(name,old,new,guards),make('restore-'+name,new,old,guards))
+        check(new[p].count(previous)==n)
+        new[p] = new[p].replace(previous,current)
+    verify(old,new,make(name,old,new,guards,delta_only=delta_only),
+           make('restore-'+name,new,old,guards,delta_only=delta_only))
     print(current,sha((OUT/(name+'.zip')).read_bytes()))
 
 

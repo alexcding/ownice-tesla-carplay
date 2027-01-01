@@ -1,0 +1,33 @@
+--- reader.js
++++ reader.js
+@@ -126,3 +126,3 @@
+ function createCarAudio(selected) {
+-  let ctx, queue, next=0, idle, prompt, lastPacket=0;
++  let ctx, next=0, idle, prompt, lastPacket=0;
+   const format=createMusicFormat(),lead=createMusicLead();
+@@ -178,3 +178,2 @@
+       window.carAudioStats=stats;
+-      if(typeof createStereoQueue==="function")queue=createStereoQueue(ctx,stats);
+       route();
+@@ -195,3 +194,2 @@
+   function clear(){
+-    queue?.clear();
+     for(const n of nodes){n.onended=null;n.stop();n.disconnect()}
+@@ -202,4 +200,2 @@
+     button.hidden=true;
+-    queue?.close();
+-    stats.renderer=undefined;
+     clear();
+@@ -252,11 +248,4 @@
+          frame.timestamp!==((prior.timestamp+1024)>>>0))clear();
+-    }else if(prior){queue?.close();clear()}
++    }else if(prior)clear();
+     prior=frame;
+-    if(frame && queue?.push(data,next)){
+-      next=0;
+-      stats.renderer="worklet";
+-      stats.frames++;
+-      return true;
+-    }
+-    stats.renderer="scheduled";
+     const pcm=ctx.createBuffer(2,1024,rate);

@@ -38,6 +38,8 @@ struct Audio {
     bool forwarding;
     bool apap, seen, playing, anchored, drained;
     bool afterFlush, seeking;
+    bool hasRtpFloor, localStart;
+    uint32_t rtpFloor;
     unsigned markerStart, inspected;
     uint32_t anchor, position;
     uint64_t start, media;
@@ -138,7 +140,7 @@ static const Configuration *lookup(Audio *a,uint64_t id){
 struct Receiver {
     Route route;
     Audio *audio;
-    uint32_t generation, retired, markers, skipSamples;
+    uint32_t generation, retired, markers, skipSamples, rejectedSize;
     bool enabled, offered;
 };
 Receiver *create(Route route) {
@@ -168,8 +170,21 @@ unsigned waitState(const Receiver *r){
     return a->drained?2:3;
 }
 unsigned retirement(const Receiver *r){return r?r->retired:0;}
+unsigned rejectedSize(const Receiver *r){return r?r->rejectedSize:0;}
 bool active(const Receiver *r){return r && r->audio;}
+uint32_t generation(const Receiver *r){return r->generation;}
 unsigned queued(const Receiver *r) {return r && r->audio?r->audio->count:0;}
+
+unsigned intakeBudget(const Receiver *r){
+    auto *a=r->audio;
+    // The stereo renderer polls at most 10 ms apart. One record per poll
+    // still fills faster than playback. Keep full speed for track changes
+    // and low water, including a stale prefix blocking the new anchor.
+    if(a && !a->apap && a->playing && !a->afterFlush && !a->localStart &&
+       a->count>=15*SampleRate/Frames &&
+       a->q[a->head].time==uint32_t(a->media)+uint32_t(a->position-a->anchor))return 1;
+    return 16;
+}
 
 Status info(Receiver *r,plist_t response) {
     // A pre-negotiation /info is also used by legacy clients. Never
@@ -253,12 +268,51 @@ static Status setup(Receiver *r,plist_t stream,plist_t reply) {
     plist_array_append_item(streams,answer);
     release(r->audio);
     r->audio=a;r->retired=0;
+    r->markers=r->skipSamples=r->rejectedSize=0;
     ++r->generation;
     return Handled;
 }
 
-static Status flush(Receiver *r,plist_t req) {
+static Status flush(Receiver *r,plist_t req,uint64_t now) {
     Audio *a=r->audio;
+    // DiPlay's stereo transport uses an exclusive 32-bit RTP cutoff.
+    // Ignore the optional sequence hint for a timestamp prefix. Control
+    // can beat the corresponding TCP upload, including during a pause.
+    if(!a->apap && item(req,"flushUntilTS") && !item(req,"flushFromTS") &&
+       !item(req,"flushFromSeq") && !item(req,"flushFromRTPTime") &&
+       !item(req,"flushFromMediaTimeValue") && !item(req,"flushFromMediaTimeScale")){
+        uint64_t ts;
+        if(!num(req,"flushUntilTS",ts) || ts>UINT32_MAX)return Rejected;
+        a->rtpFloor=uint32_t(ts);
+        a->hasRtpFloor=true;
+        while(a->count && int32_t(a->q[a->head].time-a->rtpFloor)<0)pop(a);
+        // If there is no retained tail the new track may restart numbering.
+        if(!a->count)a->seen=false;
+        // A new track may already be preloaded when the flush arrives.
+        // Don't schedule its retained first block using the previous
+        // track's clock. Preserve a matching SETRATE that arrived first.
+        // A cutoff inside an AAC unit drops that unit. The first complete
+        // one is up to 1023 samples later, including across timestamp wrap.
+        // Anchor at the cutoff so output() preserves that fractional delay.
+        const bool retained=a->count && uint32_t(a->q[a->head].time-a->rtpFloor)<Frames;
+        const bool scheduled=a->anchor==a->rtpFloor && a->start>now;
+        if(a->anchored && !scheduled && (!a->count ||
+           (retained && int32_t(a->rtpFloor-a->position)>0))){
+            a->position=a->anchor=a->rtpFloor;
+            a->media=a->rtpFloor;
+            if(now)a->start=now;
+            a->localStart=true;
+        }
+        resetCodec(a);
+        ++r->generation;
+        a->afterFlush=true;
+        // Old playback can still be active. Never infer a new media
+        // origin from the old track's anchor while SETRATE is in flight.
+        a->seeking=false;
+        a->markerStart=a->inspected=0;
+        r->skipSamples|=0x8000;
+        return Handled;
+    }
     uint64_t from=0,until=0;
     bool lower=item(req,"flushFromSeq"),upper=item(req,"flushUntilSeq");
     if((lower && (!num(req,"flushFromSeq",from)||from>SeqMask)) ||
@@ -275,8 +329,10 @@ static Status flush(Receiver *r,plist_t req) {
         return 1;
     };
     uint64_t t0=0,t1=0;
-    int begin=bound("flushFromMediaTimeValue","flushFromMediaTimeScale","flushFromRTPTime",t0);
-    int end=bound("flushUntilMediaTimeValue","flushUntilMediaTimeScale","flushUntilRTPTime",t1);
+    int begin=bound("flushFromMediaTimeValue","flushFromMediaTimeScale",
+                    item(req,"flushFromTS")?"flushFromTS":"flushFromRTPTime",t0);
+    int end=bound("flushUntilMediaTimeValue","flushUntilMediaTimeScale",
+                  item(req,"flushUntilTS")?"flushUntilTS":"flushUntilRTPTime",t1);
     if(begin<0 || end<0)return Rejected;
     if(!lower && !upper && !begin && !end &&
        plist_dict_get_size(req)>(item(req,"streamID")?1u:0u))return Rejected;
@@ -298,6 +354,10 @@ static Status flush(Receiver *r,plist_t req) {
         }
     }
     a->count=keep;
+    if(!lower && !upper && !begin && !end){
+        a->hasRtpFloor=false;
+        if(!a->apap)a->seen=false;
+    }
     a->afterFlush=true;a->seeking=false;
     a->markerStart=a->inspected=0;
     if(removed || (!lower && !upper && !begin && !end)) {
@@ -305,6 +365,11 @@ static Status flush(Receiver *r,plist_t req) {
     }
     // Keep transport sequence state across a flush on the same TCP stream.
     return Handled;
+}
+
+static bool matchesStream(plist_t d,uint64_t id){
+    return (!item(d,"streamID") || equals(d,"streamID",id)) &&
+           (!item(d,"streamConnectionID") || equals(d,"streamConnectionID",id));
 }
 
 Status control(Receiver *r,const char *method,plist_t req,plist_t reply,uint64_t now){
@@ -327,14 +392,13 @@ Status control(Receiver *r,const char *method,plist_t req,plist_t reply,uint64_t
         }
         if(!target)return Pass;
         if(!strcmp(method,"SETUP"))return setup(r,target,reply);
-        if(a && ((item(target,"streamConnectionID") && !equals(target,"streamConnectionID",a->id)) ||
-                 (item(target,"streamID") && !equals(target,"streamID",a->id))))
+        if(a && (!matchesStream(target,a->id) || !matchesStream(req,a->id)))
             return Rejected;
         release(a);r->audio=nullptr;return Handled;
     }
     if(!a)return Pass;
-    if(item(req,"streamID") && !equals(req,"streamID",a->id))return Rejected;
-    if(!strcmp(method,"FLUSHBUFFERED"))return flush(r,req);
+    if(!matchesStream(req,a->id))return Rejected;
+    if(!strcmp(method,"FLUSHBUFFERED"))return flush(r,req,now);
     if(!strcmp(method,"SETMAGICCOOKIE")){
         auto data=item(req,"magicCookie");
         uint64_t n=0,id;
@@ -357,6 +421,11 @@ Status control(Receiver *r,const char *method,plist_t req,plist_t reply,uint64_t
         if(!list)return Rejected;
         auto status=plist_new_dict();
         put(status,"type",103);put(status,"streamID",a->id);put(status,"rtpTime",a->position);
+        if(!a->apap && a->anchored){
+            put(status,"streamConnectionID",a->id);
+            put(status,"sampleRate",SampleRate);
+            put(status,"sampleTime",a->position);
+        }
         plist_array_append_item(list,status);
         return Handled;
     }
@@ -366,7 +435,17 @@ Status control(Receiver *r,const char *method,plist_t req,plist_t reply,uint64_t
     auto v=item(req,"rate");
     if(is(v,PLIST_REAL))plist_get_real_val(v,&rate);
     if(is(v,PLIST_INT))rate=plist_dict_get_uint(req,"rate");
-    if(rate==0){a->playing=false;++r->generation;return Handled;}
+    if(rate==0){
+        a->playing=false;
+        if(!a->apap && a->anchored){
+            a->media+=uint32_t(a->position-a->anchor);
+            a->anchor=a->position;
+            a->start=now;
+            anchorReply(a,reply,r->route.timeline);
+        }
+        ++r->generation;
+        return Handled;
+    }
     if(rate!=1)return Rejected;
     uint64_t samples,scale,media,start=now,rtp;
     bool hasMedia=num(req,"mediaTimeValue",media) && num(req,"mediaTimeScale",scale);
@@ -383,6 +462,9 @@ Status control(Receiver *r,const char *method,plist_t req,plist_t reply,uint64_t
     if(hasMedia){
         if(!timestamp(media,scale,samples))return Rejected;
     }else if(hasRtp)samples=rtp;
+    else if(!a->apap && a->hasRtpFloor)samples=a->rtpFloor;
+    else if(!a->apap && a->anchored)samples=a->media+uint32_t(a->position-a->anchor);
+    else if(!a->apap && a->count)samples=a->q[a->head].time;
     else return Rejected;
     if(item(req,"networkTimeSecs") || item(req,"networkTimeFrac")){
         if(!clockTime(req,"networkTimeSecs","networkTimeFrac",start))return Rejected;
@@ -391,15 +473,25 @@ Status control(Receiver *r,const char *method,plist_t req,plist_t reply,uint64_t
         resetCodec(a);++r->generation;
     }
     r->route.timeline=timeline;
+    // An explicit rate-one anchor supersedes the previous flush, including
+    // a backwards seek. Retain the cutoff while the sender is paused.
+    if(!a->apap && a->hasRtpFloor)a->rtpFloor=uint32_t(samples);
     a->seeking=a->afterFlush;
     a->inspected=0;
     // The whole media queue holds at most two minutes. A post-flush
     // network clock beyond that window cannot schedule this restart.
-    if(a->seeking && now && start>now && start-now>120*Second){
-        start=now;r->skipSamples|=0x1000;
+    if(a->seeking && now && start>now && start-now>(a->hasRtpFloor?Second:120*Second)){
+        // A stereo restart with a stale future clock uses the receiver's
+        // clock and DiPlay's 400 ms lead. Preserve normal short deadlines.
+        start=a->hasRtpFloor?now+400000000ULL:now;
+        r->skipSamples|=0x1000;
     }
+    uint32_t resumeRtp=a->position;
+    if(hasRtp)resumeRtp=uint32_t(rtp);
+    else if(hasMedia || !a->anchored || a->afterFlush)resumeRtp=uint32_t(samples);
     a->playing=a->anchored=true;
-    a->anchor=a->position=hasRtp?uint32_t(rtp):uint32_t(samples);
+    a->localStart=!a->apap && !item(req,"networkTimeSecs");
+    a->anchor=a->position=resumeRtp;
     a->media=samples;a->start=start;
     anchorReply(a,reply,r->route.timeline);
     put(reply,"firstAvailableRTPTime",a->anchor);
@@ -460,6 +552,15 @@ static Result record(Receiver *r,unsigned n,End103 &reason) {
     uint64_t cookieID=0;
     bool hasID=false;
     reason=Header;
+    // A track boundary can contain only the authenticated transport
+    // header. It has no samples and must not consume a sequence number.
+    // Authentication above is mandatory, including for empty records.
+    if(!len){
+        if(!a->apap && hdr[0]!=0x80)return Invalid;
+        if(a->afterFlush)a->markerStart=a->count+1;
+        r->skipSamples|=0x0800;
+        return Ready;
+    }
     if(extended){
         for(;;){
             unsigned id,size;
@@ -527,6 +628,7 @@ static Result record(Receiver *r,unsigned n,End103 &reason) {
     }else{
         if(hdr[0]!=0x80)return Invalid;
         samples=be(hdr+4,4);seq=be(hdr+2,2);
+        if(a->hasRtpFloor && int32_t(uint32_t(samples)-a->rtpFloor)<0)return Ready;
     }
     reason=Sequence;
     unsigned delta=(seq-a->seq)&mask;
@@ -614,8 +716,11 @@ Result receive(Receiver *r) {
     };
     for(;;){
         unsigned need=a->used<prefix?prefix:be(a->rx,prefix);
-        if(a->used>=prefix && (need>(unsigned)sizeof a->rx || need<=(a->apap?43u:38u)))
+        if(a->used>=prefix && (need>(unsigned)sizeof a->rx || need<(a->apap?43u:38u))){
+            // Record only a bounded length category and the prefix width.
+            r->rejectedSize=(prefix<<16)|(need>MaxRecord?MaxRecord+1:need);
             return abortStream(BadSize);
+        }
         if(a->used==need){
             End103 reason=InvalidRecord;
             auto status=record(r,need,reason);
@@ -659,18 +764,19 @@ static void alignSeek(Receiver *r,uint64_t now){
         r->skipSamples|=0x2000;
     }else{
         a->inspected=a->count;
-        // Never promote arbitrary old data. Require an authenticated
-        // post-flush boundary and three sequential units beyond the
-        // entire upload horizon before adopting a new media origin.
+        // Stereo track changes have an explicit cutoff and a fresh rate
+        // command. Only rebase after the authenticated marker and three
+        // continuous frames. Keep the full horizon for other transports.
         if(!a->markerStart)return;
         start=a->markerStart-1;
-        if(start+SeekLookahead>a->count || offset(start)<=120*int32_t(SampleRate) ||
+        int32_t horizon=(a->hasRtpFloor?1:120)*int32_t(SampleRate);
+        if(start+SeekLookahead>a->count || offset(start)<=horizon ||
            timeAt(start+1)-timeAt(start)!=Frames || timeAt(start+2)-timeAt(start+1)!=Frames)return;
         a->media=timeAt(start);
         r->skipSamples|=0x4000;
     }
     while(start){pop(a);--start;}
-    if(now>a->start && now-a->start>Second/4)a->start=now;
+    if((a->apap || a->localStart) && now>a->start && now-a->start>Second/4)a->start=now;
     resetCodec(a);++r->generation;
 }
 
@@ -694,6 +800,14 @@ Result output(Receiver *r,uint64_t now,Output *out,bool direct) {
         if(delta>UINT64_MAX-a->start)return Invalid;
         uint64_t due=a->start+delta;
         if(now<due){out->due=due;return Wait;}
+        // SETRATE can beat the first TCP upload. Start a locally timed
+        // run at its first playable unit instead of dumping the elapsed
+        // interval into the browser. Never advance a future deadline or
+        // retime an explicit network anchor or steady-state packets.
+        if(a->localStart && now-due>Second*Frames/SampleRate){
+            a->start+=now-due;
+            due=now;
+        }
         uint32_t rtp=a->anchor+uint32_t(offset);
         bool forward=direct && u.index==23 && !u.cookie && u.len && u.len<=MaxAAC103;
         if(a->position!=rtp || a->forwarding!=forward || (a->decoder && (a->activeSize!=u.cookie ||
@@ -735,8 +849,10 @@ Result output(Receiver *r,uint64_t now,Output *out,bool direct) {
             return Invalid;
         }
         a->seeking=a->afterFlush=false;
+        a->localStart=false;
         a->markerStart=a->inspected=0;
         a->position=rtp+Frames;
+        if(a->hasRtpFloor)a->rtpFloor=uint32_t(a->media)+uint32_t(offset)+Frames;
         if(out->channels==2){
             header103(out->wire,2,r->generation,rtp);
             if(forward){out->wire[4]=3;out->wire[6]=0;}

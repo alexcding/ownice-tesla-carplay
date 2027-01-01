@@ -3,7 +3,7 @@
 #include <sys/wait.h>
 #include <time.h>
 
-static int bridgeTest(plist_t req,plist_t stream,plist_t state,const uint8_t *key){
+static int bridgeTest(plist_t req,plist_t stream,plist_t state,const uint8_t *key,bool pcm){
     int pair[2];
     CHECK(socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair)==0);
     pid_t pid=fork();
@@ -12,7 +12,7 @@ static int bridgeTest(plist_t req,plist_t stream,plist_t state,const uint8_t *ke
         if(dup2(pair[1],0)<0)_exit(110);
         close(pair[0]);close(pair[1]);
         setenv("LD_LIBRARY_PATH",".:/usr/z-loader/lib",1);
-        execl("./bridge-check","bridge-check",(char*)nullptr);
+        execl("./bridge-check","bridge-check",pcm?"stereo":"passthrough",(char*)nullptr);
         _exit(111);
     }
     close(pair[1]);
@@ -72,6 +72,112 @@ static int bridgeTest(plist_t req,plist_t stream,plist_t state,const uint8_t *ke
     puts("RTSP pass-through, HEVC and viewAreas merge passed");
     plist_dict_remove_item(stream,"streamConnectionID");
     boolean(stream,"supportsDynamicStreamID",true);
+    if(pcm){
+        // One TCP stream, no re-SETUP between tracks. Alternate ordering
+        // of rate/flush and include timestamp and sequence wrap.
+        CHECK(call("SETUP",req)==1 && !plist_from_bin((char*)rx.body,rx.h.count,&reply));
+        auto sid=plist_dict_get_uint(plist_array_get_item(plist_dict_get_item(reply,"streams"),0),"streamID");
+        int audio=connectPeer(reply,true);
+        CHECK(audio>=0 && sid);
+        plist_free(reply);
+        auto rate=plist_new_dict(),cut=plist_new_dict();
+        number(rate,"streamID",sid);
+        number(cut,"streamID",sid);
+        if(getenv("OWNICE_CHECK_DISCARD")){
+            CHECK(rx.h.generation==1);
+            number(rate,"rate",1);number(rate,"rtpTime",48000);
+            CHECK(call("SETRATE",rate)==1);
+            CHECK(call("SETRATE",rate)==1 && !rx.h.generation);
+            CHECK(call("POST /rateandanchortime",rate)==1 && !rx.h.generation);
+            CHECK(call("SETUP",setup)==1 && !rx.h.generation);
+            auto range=plist_new_dict();
+            number(range,"flushFromTS",96000);number(range,"flushUntilTS",97024);
+            CHECK(call("FLUSHBUFFERED",range)==1 && !rx.h.generation);
+            plist_free(range);
+            number(rate,"rtpTime",96000);
+            CHECK(call("SETRATE",rate)==1 && rx.h.generation==1);
+            number(rate,"rate",0);
+            CHECK(call("SETRATE",rate)==1 && rx.h.generation==1);
+            puts("Display queue preserved on repeated rate, proposal and unrelated flush, cleared on seek and pause");
+        }
+        FILE *data=fopen("aac.bin","rb");CHECK(data);
+        uint8_t raw[8192],packet[8300];
+        uint32_t generation=0;
+        for(unsigned k=0;k<51;k++){
+            if(k==6){
+                // Keep control connected across a partial media teardown.
+                // The next setup gets a fresh identity. Delayed controls
+                // from the old stream must not stop the replacement.
+                CHECK(call("TEARDOWN",req)==1);
+                close(audio);
+                CHECK(call("SETUP",setup)==1);
+                CHECK(call("GET /info?x=1",empty)==1);
+                CHECK(call("SETUP",req)==1 && !plist_from_bin((char*)rx.body,rx.h.count,&reply));
+                auto fresh=plist_dict_get_uint(plist_array_get_item(plist_dict_get_item(reply,"streams"),0),"streamID");
+                CHECK(fresh && fresh!=sid);
+                audio=connectPeer(reply,true);
+                CHECK(audio>=0);
+                plist_free(reply);
+                number(req,"streamID",sid);
+                CHECK(call("TEARDOWN",req)==-1);
+                plist_dict_remove_item(req,"streamID");
+                CHECK(call("FLUSHBUFFERED",cut)==-1);
+                number(rate,"streamID",fresh);
+                number(cut,"streamID",fresh);
+                puts("Media teardown, re-offer, IPv6 reconnect and stale skip rejection passed");
+            }
+            uint32_t first=k==0?0xfffff800u:(k%2?400000u:10000u)+k*8192;
+            number(rate,"rate",0);
+            CHECK(call("SETRATEANCHORTIME",rate)==1);
+            number(cut,"flushUntilTS",first);
+            if(k%2)number(cut,"flushUntilSeq",0x600001);
+            else plist_dict_remove_item(cut,"flushUntilSeq");
+            CHECK(call("FLUSHBUFFERED",cut)==1);
+            if(k%3==0)CHECK(call("FLUSHBUFFERED",cut)==1);
+            rewind(data);
+            for(unsigned i=0;i<5;i++){
+                uint16_t len;
+                CHECK(fread(&len,2,1,data)==1 && len<=sizeof raw && fread(raw,1,len,data)==len);
+                // A late old unit must not update the sequence, even after
+                // the first new unit has arrived. Keep the cutoff itself.
+                if(i<2){
+                    unsigned n=seal(packet,false,first-Frames,99,raw,len,key);
+                    CHECK(n && send(audio,packet,n,0)==ssize_t(n));
+                }
+                unsigned n=seal(packet,false,first+i*Frames,(65534+i)&65535,raw,len,key,
+                                i==0?224:96+k%2);
+                CHECK(n && send(audio,packet,n,0)==ssize_t(n));
+            }
+            usleep(25000);
+            CHECK(call("read-output",nullptr)==0);
+            number(rate,"rate",1);
+            number(rate,"rtpTime",first);
+            CHECK(call("SETRATE",rate)==1);
+            unsigned peak=0,low=0;
+            for(unsigned i=0;i<5;i++){
+                int rc=0;
+                for(unsigned tries=0;tries<300 && !rc;tries++){
+                    rc=call("read-output",nullptr);
+                    if(!rc)usleep(1000);
+                }
+                CHECK(rc==1 && rx.h.timestamp==first+i*Frames && rx.h.count==Stereo103);
+                CHECK(rx.h.channels==2 && rx.body[6]==24 && rx.body[7]==48);
+                if(!i){CHECK(!k || generation!=rx.h.generation);generation=rx.h.generation;}
+                CHECK(generation==rx.h.generation);
+                for(unsigned j=Header103;j<rx.h.count;j+=3){
+                    peak|=rx.body[j+2];low|=rx.body[j];
+                }
+            }
+            CHECK(peak && low);
+        }
+        CHECK(call("TEARDOWN",req)==1);
+        fclose(data);close(audio);close(pair[0]);
+        int status;
+        CHECK(waitpid(pid,&status,0)==pid && WIFEXITED(status) && WEXITSTATUS(status)==0);
+        plist_free(rate);plist_free(cut);plist_free(setup);plist_free(empty);
+        puts("50 switches across 51 tracks, 255 stereo 24-bit 48 kHz PCM blocks with low bytes, late arrivals and wrap passed");
+        return 0;
+    }
     // Reproduce the stereo pause sequence on one control owner. Include
     // repeated flushes and a short read at every media boundary. Verify
     // that later setups deliver exact AAC bytes without a trial marker.

@@ -25,8 +25,8 @@ LEGACY_PINS={
 
 PINS={
     AIR:LEGACY_PINS[AIR],
-    PLUGIN:"380bcc3dc194a1efee41e482c5abc0384bb38895111d4639a7d4d2bebb0636cd",
-    WORKER:"317eb909c7ab9d060b858e877b06afafbd2f80ea61e817f9e03bde13f48cf472",
+    PLUGIN:"5812f85c261ccbd61bd69ef94cf986c4d1e9c2772ff48933140c7d3e0c6fda12",
+    WORKER:"9a737fa916737cae231aac9bd7d4edbf02b8b910fb09d052f3627a3ad9651b50",
 }
 
 def once(s,a,b):
@@ -80,22 +80,31 @@ def main(stock):
         pre+=f'[ ! -e "$ROOT/{p}" ] && [ ! -L "$ROOT/{p}" ] || exit 1\n'
     for p in files+[PLUGIN,WORKER]:
         pre+=verify("./"+p,sha(entries[p][0]),"exit 1")
-    # Copy before any receiver changes. The normal installer swaps all six
-    # original files atomically. Its rollback retains the vendor backup.
-    stage=""
+    # Keep both copies private on the destination filesystem until verified.
+    # After publication, rollback only removes files matching the pinned pair.
+    stage="""  stage="$ROOT/usr/z-loader/lib/.cp103-stage-$$"
+  mkdir -m 700 "$stage" || exit 1
+  trap 'rm -f "$stage/plugin" "$stage/worker"; rmdir "$stage"' EXIT
+  trap 'exit 1' HUP INT TERM
+"""
     clean="  digest() { sha256sum \"$1\" | awk '{print $1}'; }\n"
-    for p in [PLUGIN,WORKER]:
-        stage+=f'  cp -p "./{p}" "$ROOT/{p}" || return 1\n'
-        stage+=verify("$ROOT/"+p,PINS[p],"return 1")
-        stage+=f'  rm -f "./{p}" || return 1\n'
-        clean+=f'  if [ "$(digest "$ROOT/{p}")" = "{PINS[p]}" ]; then rm -f "$ROOT/{p}"; fi\n'
-    stage+=f'  chmod 755 "$ROOT/{WORKER}" || return 1\n'
+    for p,name in [(PLUGIN,"plugin"),(WORKER,"worker")]:
+        stage+=f'  cp -p "./{p}" "$stage/{name}" || exit 1\n'
+        stage+=verify("$stage/"+name,PINS[p],"exit 1")
+        clean+=f'  if [ -f "$ROOT/{p}" ] && [ "$(digest "$ROOT/{p}")" = "{PINS[p]}" ]; then rm -f "$ROOT/{p}"; fi\n'
+    # Remove the package copies only after both renames. Otherwise the
+    # vendor's recursive copy in step 4 would overwrite the verified files.
+    stage+=f'''  chmod 755 "$stage/worker" || exit 1
+  mv "$stage/plugin" "$ROOT/{PLUGIN}" || exit 1
+  mv "$stage/worker" "$ROOT/{WORKER}" || exit 1
+  rm -f "./{PLUGIN}" "./{WORKER}" || exit 1
+'''
     clean+=f'  rm -f "$ROOT/{LOG}"\n'
     restore=once(restore,'  rm -f "$ZQ/active"\n',clean+'  rm -f "$ZQ/active"\n')
     entries[NATIVE_META+"/restore.sh"]=(restore,0o755)
     installer=once(installer,"# 1. Back up",pre+"\n# 1. Back up")
     installer=once(installer,'touch "$ZQ/active"\n',
-        'stage_audio() {\n'+stage+'}\nstage_audio || fail_restore "audio staging failed"\ntouch "$ZQ/active"\n')
+        'stage_audio() (\n'+stage+')\nstage_audio || fail_restore "audio staging failed"\ntouch "$ZQ/active"\n')
     post=""
     for p in files+[PLUGIN,WORKER]:
         post+=verify("$ROOT/"+p,sha(entries[p][0]),'fail_restore "native readback failed"')

@@ -3,6 +3,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 from pathlib import Path
 from subprocess import run
+from shutil import which
 import os
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
@@ -41,6 +42,40 @@ with TemporaryDirectory(dir=OUT) as td:
                 check(run(["sh","update.sh"],cwd=wd,env=env).returncode!=0)
                 check(all((root/n).read_bytes()==stock.read(n) for n in names))
                 worker.write_bytes(data)
+                # Simulate ENOSPC, silent truncation and a failure after
+                # publishing the first file. Retry the same unpacked input.
+                stub=t/"bin"
+                stub.mkdir()
+                for cmd in ("cp","mv"):
+                    real=which(cmd)
+                    check(real is not None)
+                    put(stub/cmd, f'''#!/bin/sh
+if [ "{cmd}" = "$FAIL_CMD" ]; then
+  case "$2" in
+    "./$FAIL_SRC"|"$ZQ_ROOT/$FAIL_SRC")
+      touch "$HIT"
+      if [ "{cmd}" = cp ]; then
+        echo partial > "$3"
+        exit "$FAIL_STATUS"
+      fi
+      exit 1 ;;
+  esac
+fi
+exec "{real}" "$@"
+'''.encode())
+                    (stub/cmd).chmod(0o755)
+                hit=t/"injected"
+                for cmd,src,status in (("cp",PLUGIN,1),("cp",WORKER,1),("cp",WORKER,0),("mv",WORKER,1)):
+                    fault=dict(env,PATH=str(stub)+os.pathsep+env["PATH"],FAIL_CMD=cmd,
+                               FAIL_SRC=src,FAIL_STATUS=str(status),HIT=str(hit))
+                    check(run(["sh","update.sh"],cwd=wd,env=fault).returncode!=0)
+                    check(hit.exists())
+                    hit.unlink()
+                    check(not any((root/n).exists() for n in (PLUGIN,WORKER,LOG,"misc/zq-native/active")))
+                    check(not list((root/WORKER).parent.glob(".cp103-stage-*")))
+                    check(all((root/n).read_bytes()==stock.read(n) for n in names))
+                    check(all(sha((wd/n).read_bytes())==PINS[n] for n in (PLUGIN,WORKER)))
+                print("audio staging failure cleanup and retry verified")
             run(["sh","update.sh"],cwd=wd,env=env,check=True)
             if name=="install":
                 check((root/WORKER).stat().st_mode & 0o111)

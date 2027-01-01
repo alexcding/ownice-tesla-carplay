@@ -124,7 +124,7 @@ function readGuidance(data,ctx){
 }
 
 function createCarAudio(selected) {
-  let ctx, next=0, idle, prompt, lastPacket=0;
+  let ctx, queue, next=0, idle, prompt, lastPacket=0;
   const format=createMusicFormat(),lead=createMusicLead();
   let prior=null;
   function route(){
@@ -176,6 +176,7 @@ function createCarAudio(selected) {
     if(!ctx){
       ctx=output?.get() ?? new AudioContext({latencyHint:"interactive"});
       window.carAudioStats=stats;
+      if(typeof createStereoQueue==="function")queue=createStereoQueue(ctx,stats);
       route();
       ctx.onstatechange=()=>{if(ctx?.state==="running")button.hidden=true};
     }
@@ -192,12 +193,15 @@ function createCarAudio(selected) {
   document.addEventListener("click",activate,true);
   owner?.addEventListener("click",activate,true);
   function clear(){
+    queue?.clear();
     for(const n of nodes){n.onended=null;n.stop();n.disconnect()}
     nodes.clear();next=0;lead.reset();
   }
   function stop(resetFormat=true,keepRunning=false){
     clearTimeout(idle);idle=undefined;clearTimeout(prompt);prompt=undefined;
     button.hidden=true;
+    queue?.close();
+    stats.renderer=undefined;
     clear();
     if(!keepRunning)clearGuidance();
     if(resetFormat)format.reset();
@@ -246,8 +250,15 @@ function createCarAudio(selected) {
     if(frame){
       if(!prior || prior.generation!==frame.generation ||
          frame.timestamp!==((prior.timestamp+1024)>>>0))clear();
-    }else if(prior)clear();
+    }else if(prior){queue?.close();clear()}
     prior=frame;
+    if(frame && queue?.push(data,next)){
+      next=0;
+      stats.renderer="worklet";
+      stats.frames++;
+      return true;
+    }
+    stats.renderer="scheduled";
     const pcm=ctx.createBuffer(2,1024,rate);
     unpackMusicPCM(v,stats.bits,pcm.getChannelData(0),pcm.getChannelData(1),frame?16:0);
     return schedule(pcm,!!frame);

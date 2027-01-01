@@ -1,0 +1,24 @@
+--- reader.js
++++ reader.js
+@@ -276,3 +276,2 @@
+   const owner=window.frameElement?.ownerDocument;
+-  const output=owner?.defaultView?.owniceOutput;
+   const button=document.createElement("button");
+@@ -286,3 +285,3 @@
+     if(!ctx){
+-      ctx=output?.get() ?? new AudioContext({latencyHint:"interactive"});
++      ctx=new AudioContext({latencyHint:"interactive"});
+       window.carAudioOutput={rate:ctx.sampleRate,channels:ctx.destination.channelCount,
+@@ -319,3 +318,3 @@
+     lastPacket=0;stats.sourceRate=stats.leadMs=stats.gapMs=stats.underruns=0;
+-    if(!keepRunning && !output?.casting && ctx?.state==="running")ctx.suspend().catch(()=>{});
++    if(!keepRunning && ctx?.state==="running")ctx.suspend().catch(()=>{});
+   }
+@@ -324,6 +323,3 @@
+     owner?.removeEventListener("pointerup",activate,true);
+-    stop();
+-    if(output && ctx)ctx.onstatechange=null;
+-    if(!output)ctx?.close().catch(()=>{});
+-    ctx=null;
++    stop();ctx?.close().catch(()=>{});ctx=null;
+   });

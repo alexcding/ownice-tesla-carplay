@@ -6,7 +6,7 @@
 
 // Same-host ARM ABI, one private SOCK_SEQPACKET pair per authenticated
 // session. No filesystem socket or public listener for control messages.
-enum { ControlLimit=65536 };
+enum { ControlLimit=65536, ControlDiscard103=1 };
 struct Request103 {
     uint64_t now, timeline;
     struct Endpoint103 local, peer;
@@ -42,4 +42,7 @@ int bridge_poll(struct Bridge103 *b,int direct, uint64_t session_ns, struct Repl
                 uint8_t *pcm, unsigned capacity);
 int bridge_disconnected(const struct Bridge103 *b);
 int bridge_active(const struct Bridge103 *b);
+#ifdef OWNICE_ASYNC_MEDIA
+int bridge_discard_music(const struct Bridge103 *b);
+#endif
 void bridge_close(struct Bridge103 *b);

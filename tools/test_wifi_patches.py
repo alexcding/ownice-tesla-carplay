@@ -15,6 +15,7 @@ busybox ash, driver and hostapd are not exercised.
 
 import argparse
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -27,7 +28,7 @@ import player_patches  # noqa: E402
 import wifi_patches  # noqa: E402
 
 PREFIXES = ["/dev/", "/usr/z-loader/", "/data/local/tmp/", "/etc/", "/sys/bus/", "/proc/net/",
-            "/lib/modules/", "/var/run/", "/tmp/", "/proc/uptime"]
+            "/lib/modules/", "/var/run/", "/tmp/", "/proc/uptime", "/proc/sys/"]
 
 # State files in the temp root: running, enabled, chan, vht (runtime VHT center), sta.
 # MOCK_VHT=reject: hostapd exits on a config with VHT. MOCK_ENABLE_VHT=reject:
@@ -103,14 +104,16 @@ def make_root(script, hostapd_conf, mode, channel, fails=None):
     for p in PREFIXES:
         text = text.replace(p, f"{root}{p}")
     for d in ["dev", "usr/z-loader", "data/local/tmp", "etc", "sys/bus/sdio/devices/mmc1:0001:1", "var/run", "bin",
-              "tmp", "proc"]:
+              "tmp", "proc/sys/kernel/random"]:
         (root / d).mkdir(parents=True, exist_ok=True)
     (root / "sys/bus/sdio/devices/mmc1:0001:1/device").write_text("0x8179\n")
     (root / "proc/uptime").write_text("61.00 50.00\n")
+    (root / "proc/sys/kernel/random/boot_id").write_text("boot-1\n")
     (root / "etc/hostapd.conf").write_text(hostapd_conf)
     (root / "etc/model").write_text("MODEL=T3\nSERIAL=TEST\n")
     z = root / "usr/z-loader"
     (z / "wifi-channel").write_text(f"{channel}\n")
+    (z / "zq-build").write_text("oc28+test\n")
     (z / "wifi-channel-mode").write_text(f"{mode}\n")
     (z / "country").write_text("CA\n")
     (z / "first_boot").write_text("1\n")
@@ -150,14 +153,27 @@ def wait_for(cond, timeout=5):
     return cond()
 
 
-def run_softap(scripts, hostapd_conf, mode, channel, fails=None, **mock):
-    root = make_root(scripts[wifi_patches.SOFTAP_PATH], hostapd_conf, mode, channel, fails)
+watchers = {}
+
+
+def start_softap(root, **mock):
     # The background watcher outlives the script (stopped by stop_watchers), so
     # output goes to a file: a pipe would stay open until the watcher exits.
     with open(root / "out", "w") as out:
-        rc = subprocess.run(["/bin/sh", root / "script.sh"], env=env_for(root, **mock), cwd=root,
-                            stdout=out, stderr=subprocess.STDOUT, timeout=20).returncode
+        proc = subprocess.Popen(["/bin/sh", root / "script.sh"], env=env_for(root, **mock), cwd=root,
+                                stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        watchers[root] = proc.pid
+        try:
+            rc = proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            stop_watchers(root)
+            raise
     return root, rc
+
+
+def run_softap(scripts, hostapd_conf, mode, channel, fails=None, **mock):
+    root = make_root(scripts[wifi_patches.SOFTAP_PATH], hostapd_conf, mode, channel, fails)
+    return start_softap(root, **mock)
 
 
 def cli(root, *args, **mock):
@@ -167,7 +183,12 @@ def cli(root, *args, **mock):
 
 
 def stop_watchers(root):
-    subprocess.run(["pkill", "-f", str(root / "script.sh")], check=False)
+    # Only stop children of this simulated boot, even if the next boot
+    # reuses the same temporary filesystem.
+    try:
+        os.killpg(watchers.pop(root), signal.SIGTERM)
+    except ProcessLookupError:
+        pass
 
 
 def main():
@@ -205,13 +226,14 @@ def main():
         check(f"fixed {channel}: stock config kept", f"channel={channel}\n" in text and "ssid=T3-TEST\n" in text, text)
         check(f"fixed {channel}: hostapd started once, AP enabled",
               (root / "log").read_text().count("hostapd -B") == 1 and (root / "enabled").exists())
-        check(f"fixed {channel}: no persistent counter", fails_file(root) is None, str(fails_file(root)))
+        check(f"fixed {channel}: no legacy counter", fails_file(root) is None, str(fails_file(root)))
         stop_watchers(root)
 
     for mode, channel in [("auto50", 161), ("auto24", 6), (6, 6), (165, 165), (157, 161)]:
         root, _ = softap(mode, channel)
         check(f"mode {mode} channel {channel}: no VHT, no counter",
-              vht_lines(root) == [] and fails_file(root) is None, f"{vht_lines(root)} {fails_file(root)}")
+              vht_lines(root) == [] and fails_file(root) is None
+              and not (root / "usr/z-loader/zq-vht-attempts").exists())
         stop_watchers(root)
 
     root, _ = softap(161, 161, vht="reject")
@@ -219,13 +241,32 @@ def main():
     check("driver rejects VHT: restarted without it",
           vht_lines(root) == [] and log.count("hostapd -B") == 2 and (root / "enabled").exists(), log)
     check("driver rejects VHT: logged", "802.11ac start failed" in (root / "out").read_text())
-    check("driver rejects VHT: no persistent lockout", fails_file(root) is None, str(fails_file(root)))
+    check("driver rejects VHT: no persistent lockout", fails_file(root) is None
+          and not (root / "usr/z-loader/zq-vht-attempts").exists())
     stop_watchers(root)
 
 
     root, _ = softap(161, 161, fails=2)
     check("legacy counter ignored", vht_lines(root) != [] and fails_file(root) == "2")
     stop_watchers(root)
+    attempts = root / "usr/z-loader/zq-vht-attempts"
+    for boot, count in [(1, 1), (2, 2), (2, 2), (3, 0), (3, 0), (4, 1)]:
+        (root / "proc/sys/kernel/random/boot_id").write_text(f"boot-{boot}\n")
+        start_softap(root)
+        check(f"VHT boot {boot}: attempt {count}, enabled without association",
+              bool(vht_lines(root)) == bool(count) and (root / "enabled").exists()
+              and attempts.read_text().strip() == f"oc28+test:161 boot-{boot} {count}")
+        if boot == 4:
+            (root / "sta").touch()
+            check("associated client clears VHT attempts", wait_for(lambda: not attempts.exists()))
+        stop_watchers(root)
+    (root / "sta").unlink()
+    for old in ("oc28+other:161", "oc28+test:44"):
+        attempts.write_text(f"{old} boot-2 2\n")
+        start_softap(root)
+        check(f"ignored old VHT attempts for {old}", bool(vht_lines(root))
+              and attempts.read_text().strip() == "oc28+test:161 boot-4 1")
+        stop_watchers(root)
 
     # z-tesla switches to auto50 and picks channel 36: its enable fails with center 155.
     root, _ = softap(161, 161)
@@ -277,9 +318,7 @@ def main():
         root = make_root(build(**opts)[wifi_patches.SOFTAP_PATH], conf, 44, 44)
         (root / "usr/z-loader/zj_hardware").write_text("BOX_1189B\n")
         (root / "usr/z-loader/zjinnova/web").mkdir(parents=True)
-        with open(root / "out", "w") as out:
-            subprocess.run(["/bin/sh", root / "script.sh"], env=env_for(root), cwd=root,
-                           stdout=out, stderr=subprocess.STDOUT, timeout=20)
+        start_softap(root)
         diag = root / "usr/z-loader/zjinnova/web/zq-wifi.txt"
         wait_for((root / "usr/z-loader/zjinnova/web/zq-diag-6.txt").exists)  # last step
         text = diag.read_text() if diag.exists() else ""
@@ -318,9 +357,7 @@ def main():
         for boot in (1, 2):
             for f in web.glob("zq-diag-*.txt"):
                 f.unlink()
-            with open(root / "out", "w") as out:
-                subprocess.run(["/bin/sh", root / "script.sh"], env=env_for(root), cwd=root,
-                               stdout=out, stderr=subprocess.STDOUT, timeout=20)
+            start_softap(root)
             wait_for((web / "zq-diag-6.txt").exists)
             text = (web / "zq-wifi.txt").read_text()
             stop_watchers(root)
@@ -341,6 +378,7 @@ def main():
 
     # 40 MHz fix: request after start, revert on failure, channel change, no-ops.
     ht40_script = build(ht40=True)[wifi_patches.SOFTAP_PATH]
+    check("HT40 independent of VHT attempts", "zq-vht-attempts" not in ht40_script)
     def ht40_boot(ch, fails=None, breaks=False, sec=None, hard=False, ver="2.9.11-oc4-ht40", build=None):
         root = make_root(ht40_script, conf, ch, ch, None)
         (root / "usr/z-loader/webversion").write_text(f"{ver}\n")
@@ -354,9 +392,7 @@ def main():
             (root / "cc_breaks").touch()
         if sec is not None:
             (root / "sec").write_text(f"{sec}\n")
-        with open(root / "out", "w") as out:
-            subprocess.run(["/bin/sh", root / "script.sh"], env=env_for(root), cwd=root,
-                           stdout=out, stderr=subprocess.STDOUT, timeout=20)
+        start_softap(root)
         return root
     def cc_text(root):
         p = root / "proc/net/rtl8821cs/wlan0/change_bss_chbw"

@@ -7,10 +7,14 @@
 #include <errno.h>
 #include <dlfcn.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <unistd.h>
 #include <string.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+int checkDelivery(void);
+static _Atomic unsigned discards;
+static void onDiscard(void){discards++;}
 
 #define CHECK(x) do{if(!(x)){fprintf(stderr,"CF check failed line %d\n",__LINE__);return 1;}}while(0)
 // Test the actual vendor wire routines without opening the production port
@@ -50,7 +54,7 @@ static int deliver(void *ctx,const struct Reply103 *b,const uint8_t *pcm){
     struct msghdr msg={.msg_iov=parts,.msg_iovlen=2};
     return sendmsg(*(int *)ctx,&msg,MSG_NOSIGNAL|MSG_DONTWAIT)==(ssize_t)(sizeof *b+b->count)?0:-1;
 }
-int main(void) {
+int main(int argc,char **argv) {
     CHECK(geteuid()==65534);
     void *lib=dlopen("/usr/z-loader/lib/libCoreUtils.so",RTLD_LAZY|RTLD_LOCAL);
     if(!lib){fprintf(stderr,"CoreUtils load failed %.160s\n",dlerror());return 1;}
@@ -113,7 +117,12 @@ int main(void) {
     CHECK(native.write && native.channels==6 && native.forward_aac);
     int sink[2];
     CHECK(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,sink));
-    struct Output103 output={6,deliver,&sink[1],NULL,native.forward_aac};
+    struct Output103 output={6,deliver,&sink[1],NULL,native.forward_aac,onDiscard};
+    if(argc==2 && !strcmp(argv[1],"stereo")){
+        CHECK(checkDelivery()==0);
+        output.channels=2;
+        output.forward_aac=0;
+    }
     CHECK(!server103_open("./cp103-worker",0,readClock,clock,77,output));
     int listener=socket(AF_INET6,SOCK_STREAM,0),client=socket(AF_INET6,SOCK_STREAM,0);
     struct sockaddr_in6 addr={.sin6_family=AF_INET6,.sin6_addr=IN6ADDR_LOOPBACK_INIT};
@@ -163,7 +172,9 @@ int main(void) {
             const char *path=strchr(in.h.method,' ');
             unsigned len=path?(unsigned)(path-in.h.method):strlen(in.h.method);
             if(path)path++;
+            unsigned before=discards;
             out.h.status=server103_request(s,in.h.method,len,path,path?strlen(path):0,q,base,&resp);
+            out.h.generation=discards-before;
             if(base)CFRelease(base);
             CFRelease(q);
             if(resp){

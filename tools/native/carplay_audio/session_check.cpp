@@ -22,13 +22,13 @@ static void big(uint8_t *p,uint64_t v,int n){
     while(n){p[--n]=v;v>>=8;}
 }
 static unsigned seal(uint8_t *dst,bool apap,uint32_t t,unsigned seq,
-                     const uint8_t *src,unsigned n,const uint8_t *key){
+                     const uint8_t *src,unsigned n,const uint8_t *key,uint8_t payloadType=96){
     uint8_t *h=dst+(apap?4:2),iv[12]={};
     randombytes_buf(iv+4,8);
     if(apap){
         big(h,t,8);big(h+8,48000,4);big(h+12,seq,3);
     }else{
-        h[0]=128;h[1]=96;big(h+2,seq,2);big(h+4,t,4);big(h+8,385875968,4);
+        h[0]=128;h[1]=payloadType;big(h+2,seq,2);big(h+4,t,4);big(h+8,385875968,4);
     }
     uint8_t *body=h+(apap?15:12);
     unsigned long long size=0;
@@ -323,7 +323,223 @@ int main(int argc,char **argv){
     CHECK(output(r,start+1000000000,&o,true)==Ready && o.timestamp==SampleRate);
     plist_free(blank);close(fd);
     puts("Double skip, 2350 units, full 5625 units and 4 MiB, future clock and media recovery, valid delay preserved passed");
+    // Replay repeated track changes on one owner, including a header-only
+    // record before any audio and a second one crossing the pause.
+    for(unsigned cycle=0;cycle<12;cycle++){
+        bool apap=cycle%2;
+        boolean(s,"packetFormatAPAP",apap);
+        CHECK(call("SETUP",req)==Handled);
+        fd=connectPeer(reply);CHECK(fd>=0);
+        unsigned header=apap?43:38;
+        unsigned n=seal(wire,apap,0,0,raw,0,key);
+        CHECK(n==header && send(fd,wire,n,0)==ssize_t(n) && next(r)==Ready);
+        CHECK(!queued(r) && takeSkip(r)==0x0800);
+        rewind(aac);
+        for(unsigned i=0;i<5;i++){
+            uint16_t len;
+            raw[0]=0;
+            CHECK(fread(&len,2,1,aac)==1 && len<8192 && fread(raw+1,1,len,aac)==len);
+            n=seal(wire,apap,i*Frames,apap?0x10000+i:i,raw+(apap?0:1),len+apap,key,
+                   cycle%3==0?96:cycle%3==1?97:224);
+            CHECK(n && send(fd,wire,n,0)==ssize_t(n) && next(r)==Ready);
+        }
+        number(state,"rate",1);number(state,"mediaTimeValue",0);
+        CHECK(call("SETRATE",state,start)==Handled);
+        CHECK(output(r,start,&o)==Ready && o.size==Stereo103 && !o.timestamp);
+        number(state,"rate",0);
+        CHECK(call("SETRATEANCHORTIME",state)==Handled);
+        auto drop=plist_new_dict();
+        number(drop,"flushUntilSeq",0x1000000);
+        CHECK(call("FLUSHBUFFERED",drop)==Rejected && queued(r)==4);
+        if(!apap){
+            number(drop,"flushUntilSeq",0x600001);
+            CHECK(call("FLUSHBUFFERED",drop)==Rejected && queued(r)==4);
+        }
+        number(drop,"flushUntilSeq",apap?0x10001:1);
+        CHECK(call("FLUSHBUFFERED",drop)==Handled && queued(r)==3);
+        CHECK(!takeSkip(r));
+        plist_free(drop);
+        n=seal(wire,apap,0,0,raw,0,key);
+        CHECK(send(fd,wire,n,0)==ssize_t(n) && next(r)==Ready && queued(r)==3);
+        CHECK(takeSkip(r)==0x0800);
+        number(state,"rate",1);number(state,"mediaTimeValue",2*Frames);
+        CHECK(call("SETRATE",state,start)==Handled);
+        unsigned signal=0;
+        for(unsigned i=2;i<5;i++){
+            // Walk the playback clock. A single infinitely late tick
+            // cannot drain a newly paced stereo run.
+            uint64_t due=start+uint64_t(i-2)*Frames*1000000000/SampleRate;
+            CHECK(output(r,due-1,&o)==Wait);
+            CHECK(output(r,due,&o)==Ready && o.due==due && o.timestamp==i*Frames);
+            CHECK(o.size==Stereo103 && o.channels==2 && o.wire[6]==24);
+            for(unsigned j=Header103;j<o.size;j++)signal|=o.wire[j];
+        }
+        CHECK(signal && !queued(r));
+        wire[n-9]^=1;
+        CHECK(send(fd,wire,n,0)==ssize_t(n) && next(r)==Invalid && !active(r));
+        CHECK((retirement(r)&255)==5);
+        close(fd);
+    }
+    puts("12 replacements, RTP 16-bit sequence independent of PT/marker, APAP 24-bit, PCM resume and invalid tag rejection passed");
     boolean(s,"packetFormatAPAP",false);
+    // Play, two skips while the next upload is pending, then a long
+    // empty period. Preserve the authenticated owner and pace new data.
+    {
+        CHECK(call("SETUP",req)==Handled);
+        fd=connectPeer(reply);CHECK(fd>=0);
+        auto skip=plist_new_dict(),rate=plist_new_dict();
+        number(rate,"rate",1);number(rate,"rtpTime",222222);
+        CHECK(call("SETRATE",rate,start)==Handled);
+        for(unsigned k=0;k<2;k++){
+            number(skip,"flushUntilTS",k?0xfffffc00u:333333u);
+            CHECK(call("FLUSHBUFFERED",skip,start+k)==Handled);
+            unsigned n=seal(wire,false,0,0,raw,0,key);
+            CHECK(n && send(fd,wire,n,0)==ssize_t(n) && next(r)==Ready);
+        }
+        CHECK(call("GETANCHOR",rate)==Handled && plist_dict_get_uint(reply,"rtpTime")==0xfffffc00u);
+        CHECK(call("/feedback",rate)==Handled);
+        auto note=plist_array_get_item(plist_dict_get_item(reply,"streams"),0);
+        CHECK(plist_dict_get_uint(note,"sampleTime")==0xfffffc00u);
+        CHECK(waitState(r)==3 && output(r,start+29000000000ULL,&o)==Wait);
+        rewind(aac);
+        for(unsigned i=0;i<3;i++){
+            uint16_t len;
+            CHECK(fread(&len,2,1,aac)==1 && len<8192 && fread(raw,1,len,aac)==len);
+            unsigned n=seal(wire,false,0xfffffc00u+i*Frames,i,raw,len,key);
+            CHECK(n && send(fd,wire,n,0)==ssize_t(n) && next(r)==Ready);
+        }
+        uint64_t resumed=start+30000000000ULL;
+        CHECK(output(r,resumed,&o)==Ready && o.due==resumed && o.timestamp==0xfffffc00u);
+        CHECK(output(r,resumed,&o)==Wait && o.due>resumed);
+        plist_dict_remove_item(rate,"rtpTime");
+        number(rate,"rate",0);
+        CHECK(call("SETRATEANCHORTIME",rate,resumed)==Handled);
+        CHECK(plist_dict_get_item(reply,"rtpTime") && !plist_dict_get_uint(reply,"rtpTime"));
+        CHECK(output(r,UINT64_MAX,&o)==Wait);
+        number(rate,"rate",1);
+        CHECK(call("SETRATE",rate,resumed)==Handled && output(r,resumed,&o)==Ready && !o.timestamp);
+        number(skip,"streamConnectionID",45);
+        CHECK(call("FLUSHBUFFERED",skip)==Rejected && queued(r)==1);
+        number(req,"streamID",45);
+        CHECK(call("TEARDOWN",req)==Rejected && active(r));
+        plist_dict_remove_item(req,"streamID");
+        CHECK(call("TEARDOWN",req)==Handled && !active(r));
+        close(fd);plist_free(skip);plist_free(rate);
+        puts("Two skips, 30s input gap, no-rate restart, paused resume, stale controls and wrap passed");
+    }
+    // Control can arrive before TCP or after the next song was preloaded.
+    // Preserve explicit future starts across a matching prefix flush.
+    {
+        CHECK(call("SETUP",req)==Handled);
+        fd=connectPeer(reply);CHECK(fd>=0);
+        CHECK(!setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&immediate,sizeof immediate));
+        rewind(aac);
+        uint16_t len;
+        CHECK(fread(&len,2,1,aac)==1 && len<=8192 && fread(raw,1,len,aac)==len);
+        unsigned sequence=0;
+        auto sendUnit=[&](uint32_t at){
+            unsigned size=seal(wire,false,at,sequence++,raw,len,key);
+            return size && send(fd,wire,size,0)==ssize_t(size) && next(r)==Ready;
+        };
+        auto rate=plist_new_dict(),cut=plist_new_dict();
+        number(rate,"rate",1);number(rate,"rtpTime",0);
+        CHECK(call("SETRATE",rate,start)==Handled);
+        CHECK(sendUnit(0) && sendUnit(Frames));
+        uint64_t late=start+350000000;
+        CHECK(output(r,late,&o)==Ready && o.due==late);
+        CHECK(output(r,late,&o)==Wait && o.due==late+uint64_t(Frames)*1000000000/SampleRate);
+        constexpr uint32_t track=8*SampleRate;
+        for(unsigned i=0;i<706;i++)CHECK(sendUnit(track+i*Frames));
+        number(cut,"flushUntilTS",track);
+        CHECK(call("FLUSHBUFFERED",cut,late)==Handled && queued(r)==706);
+        CHECK(call("GETANCHOR",rate)==Handled && plist_dict_get_uint(reply,"rtpTime")==track);
+        CHECK(intakeBudget(r)==16 && output(r,late,&o)==Ready && o.timestamp==track);
+        CHECK(intakeBudget(r)==1);
+        number(rate,"rate",0);
+        CHECK(call("SETRATEANCHORTIME",rate,late)==Handled);
+        number(cut,"flushUntilTS",track+4*Frames);
+        CHECK(call("FLUSHBUFFERED",cut,late)==Handled && output(r,late,&o)==Wait);
+        CHECK(call("/feedback",rate)==Handled);
+        auto note=plist_array_get_item(plist_dict_get_item(reply,"streams"),0);
+        CHECK(plist_dict_get_uint(note,"sampleTime")==track+4*Frames);
+        number(rate,"rate",1);number(rate,"rtpTime",track+4*Frames);
+        number(rate,"networkTimeSecs",start/1000000000+1);number(rate,"networkTimeFrac",0);
+        CHECK(call("SETRATE",rate,late)==Handled && call("FLUSHBUFFERED",cut,late)==Handled);
+        CHECK(output(r,late,&o)==Wait && o.due==start+1000000000);
+        CHECK(output(r,o.due,&o)==Ready && o.timestamp==track+4*Frames);
+        CHECK(intakeBudget(r)==16);
+        close(fd);plist_free(rate);plist_free(cut);
+        puts("Late first packet, preloaded skip, paused cutoff, paced fill and explicit deadline passed");
+    }
+    // Preloaded skips can fall inside a compressed unit. Exercise the
+    // actual RTP prefix path, including wrap and a rate that arrived first.
+    const unsigned offsets[]={1u,313u,1023u};
+    for(unsigned offset : offsets){
+        for(int scheduled=0;scheduled<2;scheduled++){
+            CHECK(call("SETUP",req)==Handled);
+            fd=connectPeer(reply);CHECK(fd>=0);
+            auto rate=plist_new_dict(),cut=plist_new_dict();
+            uint32_t first=offset==313?0xfffffe00u:8*SampleRate;
+            number(rate,"rate",1);number(rate,"rtpTime",first-8*SampleRate);
+            CHECK(call("SETRATE",rate,start)==Handled);
+            rewind(aac);
+            for(unsigned i=0;i<2;i++){
+                uint16_t len;
+                CHECK(fread(&len,2,1,aac)==1 && len<=8192 && fread(raw,1,len,aac)==len);
+                unsigned n=seal(wire,false,first+i*Frames,i,raw,len,key);
+                CHECK(n && send(fd,wire,n,0)==ssize_t(n) && next(r)==Ready);
+            }
+            uint64_t now=start+100000000;
+            if(scheduled){
+                number(rate,"rtpTime",first+offset);
+                number(rate,"networkTimeSecs",start/1000000000+1);
+                number(rate,"networkTimeFrac",0);
+                CHECK(call("SETRATE",rate,now)==Handled);
+            }
+            number(cut,"flushUntilTS",first+offset);
+            CHECK(call("FLUSHBUFFERED",cut,now)==Handled && queued(r)==1);
+            uint64_t due=(scheduled?start+1000000000:now)+uint64_t(Frames-offset)*1000000000/SampleRate;
+            CHECK(output(r,due-1,&o)==Wait && o.due==due);
+            CHECK(output(r,due,&o)==Ready && o.timestamp==first+Frames && o.due==due);
+            close(fd);plist_free(rate);plist_free(cut);
+        }
+    }
+    puts("Preloaded RTP cuts 1, 313, 1023, wrap and scheduled starts passed");
+    // Live first skip: a new timestamp prefix and marker raced SETRATE.
+    // Test both orderings, both clocks, and a legitimate shorter delay.
+    for(unsigned scenario=0;scenario<4;scenario++){
+        CHECK(call("SETUP",req)==Handled);
+        fd=connectPeer(reply);CHECK(fd>=0);
+        auto cut=plist_new_dict(),play=plist_new_dict();
+        number(play,"rate",1);number(play,"rtpTime",0);
+        CHECK(call("SETRATE",play,start)==Handled);
+        number(cut,"flushUntilTS",0);
+        CHECK(call("FLUSHBUFFERED",cut)==Handled && takeSkip(r)==0x8000);
+        uint32_t gap=scenario==2?0:scenario==3?SampleRate:9*SampleRate;
+        if(scenario==2){
+            number(play,"networkTimeSecs",start/1000000000+9);
+            number(play,"networkTimeFrac",0);
+        }
+        if(scenario!=1)CHECK(call("SETRATE",play,start)==Handled);
+        unsigned n=seal(wire,false,0,0,raw,0,key);
+        CHECK(send(fd,wire,n,0)==ssize_t(n) && next(r)==Ready);
+        CHECK(takeSkip(r)==(scenario==2?0x1800u:0x0800u));
+        rewind(aac);
+        for(unsigned i=0;i<3;i++){
+            uint16_t len;
+            CHECK(fread(&len,2,1,aac)==1 && len<=8192 && fread(raw,1,len,aac)==len);
+            n=seal(wire,false,gap+i*Frames,i,raw,len,key);
+            CHECK(send(fd,wire,n,0)==ssize_t(n) && next(r)==Ready);
+            if(i<2 || scenario==1)CHECK(output(r,start,&o)==Wait && !takeSkip(r));
+        }
+        if(scenario==1)CHECK(call("SETRATE",play,start)==Handled);
+        uint64_t due=start+(scenario==2?400000000ULL:scenario==3?1000000000ULL:0);
+        if(due>start)CHECK(output(r,due-1,&o)==Wait);
+        CHECK(output(r,due,&o)==Ready && o.size==Stereo103 && o.due==due);
+        CHECK(takeSkip(r)==(scenario<2?0x4000u:0u));
+        close(fd);plist_free(play);plist_free(cut);
+    }
+    puts("Stereo 9s gap before/after rate, future clock and valid 1s delay passed");
     CHECK(call("SETUP",req)==Handled);
     fd=connectPeer(reply);CHECK(fd>=0);
     // Real AAC access units, a separate RTP clock and non-aligned seeks.
@@ -370,7 +586,9 @@ int main(int argc,char **argv){
     CHECK(call("SETRATE",state,start)==Handled);
     unsigned peak=0;
     for(unsigned i=0;i<4;i++){
-        CHECK(output(r,UINT64_MAX,&o)==Ready && o.channels==2 && o.size==Stereo103 && o.wire[5]==2 && o.wire[6]==24);
+        uint64_t due=start+uint64_t(i)*Frames*1000000000/SampleRate;
+        CHECK(output(r,due-1,&o)==Wait && output(r,due,&o)==Ready && o.due==due);
+        CHECK(o.channels==2 && o.size==Stereo103 && o.wire[5]==2 && o.wire[6]==24);
         for(unsigned j=16;j<o.size;j+=3)peak|=o.wire[j];
     }
     CHECK(peak);
@@ -384,7 +602,8 @@ int main(int argc,char **argv){
     fd=connectPeer(reply);CHECK(fd>=0);
     CHECK(call("TEARDOWN",req)==Handled && receive(r)==Invalid);
     close(fd);
-    CHECK(bridgeTest(req,s,state,key)==0);
+    CHECK(bridgeTest(req,s,state,key,true)==0);
+    CHECK(bridgeTest(req,s,state,key,false)==0);
     plist_free(req);plist_free(reply);plist_free(state);plist_free(flush);
     destroy(r);sodium_memzero(key,sizeof key);
     puts("bad authentication tag rejected, new session and teardown passed");

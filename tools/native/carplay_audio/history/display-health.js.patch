@@ -1,0 +1,13 @@
+--- session_health.js
++++ session_health.js
+@@ -73,6 +73,6 @@
+           if((!playedSinceRead || boundary) && /^music-play 1 /.test(line))pending=started;
+-          // A sender can report success with no display attached. Only
+-          // music() confirms receipt, even after a previously healthy track.
+-          if(!playedSinceRead && /^(sent-bits 24|media-send-resumed|media-send-error) /.test(line))
+-            pending??=started;
++          if(/^(sent-bits 24|media-send-resumed|media-send-error) /.test(line)){
++            if(!playedSinceRead)pending??=started;
++            else pending=null;
++          }
+           if(/^(TEARDOWN|media-retired|closed|stream-error|FLUSHBUFFERED|proposal|music-pause|SETRATE|SETRATEANCHORTIME|rate|wait-input|wait-eof|wait-queued|render-failed) /.test(line)){

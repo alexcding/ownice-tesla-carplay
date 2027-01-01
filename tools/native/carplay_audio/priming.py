@@ -5,8 +5,8 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from direct_aac import checked
-from install import PINS as CURRENT_PINS
-from historical import reader as pinned_reader, AAC_LABEL, PASSTHROUGH_LABEL
+from historical import (reader as pinned_reader, handoff_status, guidance_controls,
+                        AAC_LABEL, PASSTHROUGH_LABEL)
 from upgrade import (OUT, MAIN, PAGE, CAST, PLUGIN, S24, MARKER, LOGGER, RESTORE,
                      BUILD_ID_PATH, BUILD_INFO_PATH, CUSTOM_VERSION, WORKER,
                      NATIVE_META, build_identity, make, verify, check, sha, once)
@@ -55,7 +55,6 @@ def build(source='aac103', pin='a991d5b022e59a89b3ebf6609eb2d3e737089a2238fea2dc
         check(sha(reader) == ('71eb0aacd3997f047a9ea098e076c7e92a8c5907a81c0ba0c250747cc947dbe3'
                               if name=='handoff103' else
                               '4e19bf726eb669d04008e2d3f72793c62779cb5bf2bc35efae5b946d019543d6'))
-        web = Path(__file__).resolve().parents[2]/'cast_device'
         new[MAIN] = once(main, reader, pinned_reader(name[:-3]))
         run(['node','--input-type=module','--check'], input=new[MAIN], check=True)
         before, after = (sha(b)[:12].encode() for b in (main,new[MAIN]))
@@ -66,15 +65,7 @@ def build(source='aac103', pin='a991d5b022e59a89b3ebf6609eb2d3e737089a2238fea2dc
             status=home[start:home.index(b'function monitorAudioRate()',start)]
             check(sha(status)=='9b7d73a2aed12a824c2ed91bea6acf662b12777963931dfd4a31d89b5594bd68')
             # Reproduce the historical Home independently of retired speaker controls.
-            from tempfile import TemporaryDirectory
-            with TemporaryDirectory() as folder:
-                source=Path(folder)/'recover_home.js'
-                source.write_bytes((web/'recover_home.js').read_bytes())
-                run(['patch','-s','-f','-F','0',source.name],cwd=folder,check=True,
-                    input=(Path(__file__).resolve().parent/'history/recover-home.patch').read_bytes())
-                replacement=source.read_bytes()
-            check(sha(replacement)=='e4a28140d7124b9b1f68c458e40b7d96072a11078e055015d847ed5094af9083')
-            home=once(home,status,replacement)
+            home=once(home,status,handoff_status())
             new[CAST]=once(home,b'.state),a?.frames);',b'.state),a?.frames,a?.peakDb??-201);')
         else:
             new[CAST] = once(home,AAC_LABEL.encode(),PASSTHROUGH_LABEL.encode())
@@ -82,23 +73,22 @@ def build(source='aac103', pin='a991d5b022e59a89b3ebf6609eb2d3e737089a2238fea2dc
     if name=='guidance103':
         check(guards['usr/z-loader/lib/libzlink-main.so']=='46659ea831160fd48d6db053d258dc990ffbade245f118e4181b010672812dbd')
         features+=',navigation-audio'
-        web=Path(__file__).resolve().parents[2]/'cast_device'
         main=old[MAIN]
         new[MAIN]=once(main,pinned_reader('handoff'),pinned_reader('guidance'))
         run(['node','--input-type=module','--check'],input=new[MAIN],check=True)
         before,after=(sha(b)[:12].encode() for b in (main,new[MAIN]))
         new[PAGE]=once(old[PAGE],b'cast-main.js?v='+before,b'cast-main.js?v='+after)
         home=once(old[CAST],b'"audioBuild","'+before+b'"',b'"audioBuild","'+after+b'"')
-        network=(web/'network.js').read_bytes()
-        for left,right,pin in [
-            (b'  stage.onclick=',b'  function show(','d0bcf0f737b38c92e6866e7a7cde852e64d71e181b306315241a211328e1703f'),
-            (b'  async function commands(',b'  async function mirrors(','f8d85c907ff6416a9188435d53ce0747dd4ae9d189fb4027d2d2874ccb109c4b')]:
-            def section(data):
-                check(data.count(left)==data.count(right)==1)
-                return data[data.index(left):data.index(right)]
-            check(sha(section(home))==pin)
-            home=once(home,section(home),section(network))
-        new[CAST]=home
+        def section(left,right):
+            check(home.count(left)==home.count(right)==1)
+            return home[home.index(left):home.index(right)]
+        start=b'  async function commands('
+        tap=section(b'  stage.onclick=',b'  function show(')
+        commands=section(start,b'  async function mirrors(')
+        controls=guidance_controls(tap+commands)
+        check(controls.count(start)==1)
+        split=controls.index(start)
+        new[CAST]=once(once(home,tap,controls[:split]),commands,controls[split:])
         changed.update((MAIN,PAGE,CAST))
     identity = build_identity(CUSTOM_VERSION, {p:(new[p],0o644) for p in (PLUGIN,S24,RESTORE,MAIN,PAGE,CAST)},
                               features)
@@ -146,8 +136,9 @@ if __name__ == '__main__':
               '49c2ba4890af04eaf54a2eb5593e9ec67195e68c575358b90dd3f601ca4c5e28')
     elif sys.argv[1:] == ['--guidance']:
         build('handoff103','713c0cfad3f7fc149538c14318722d88ac1f63f86e324108a6a7552ef6cd4cc3',
-              b'2.9.11-oc28+a256d3af0db8','guidance103','current',
-              CURRENT_PINS[S24],CURRENT_PINS[PLUGIN])
+              b'2.9.11-oc28+a256d3af0db8','guidance103','guidance',
+              '317eb909c7ab9d060b858e877b06afafbd2f80ea61e817f9e03bde13f48cf472',
+              '380bcc3dc194a1efee41e482c5abc0384bb38895111d4639a7d4d2bebb0636cd')
     elif len(sys.argv) == 1:
         build()
     else:

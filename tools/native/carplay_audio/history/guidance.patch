@@ -7,7 +7,20 @@
 +    if(localStorage.getItem("ownice.carplay.audio")==="phone")return;
      if(!ctx || ctx.state!=="running" && !prompt)prime();
      const pcm=readGuidance(data,ctx);
-@@ -295,6 +295,5 @@
+@@ -275,5 +275,4 @@
+   });
+   const owner=window.frameElement?.ownerDocument;
+-  const output=owner?.defaultView?.owniceOutput;
+   const button=document.createElement("button");
+   button.type="button";
+@@ -285,5 +284,5 @@
+     if(!selected())return;
+     if(!ctx){
+-      ctx=output?.get() ?? new AudioContext({latencyHint:"interactive"});
++      ctx=new AudioContext({latencyHint:"interactive"});
+       window.carAudioOutput={rate:ctx.sampleRate,channels:ctx.destination.channelCount,
+         maxChannels:ctx.destination.maxChannelCount};
+@@ -296,6 +295,5 @@
    function activate(e){
      if(!e.isTrusted || e.target?.closest?.("#audio-check") || !selected())return;
 -    // A tap can unlock audio before the first INIT. Once sent, its route wins.
@@ -15,3 +28,19 @@
 +    if(!ctx && localStorage.getItem("ownice.carplay.audio")==="phone")return;
      if(ctx?.state!=="running")prime();
    }
+@@ -318,13 +316,10 @@
+     surround=null;
+     lastPacket=0;stats.sourceRate=stats.leadMs=stats.gapMs=stats.underruns=0;
+-    if(!keepRunning && !output?.casting && ctx?.state==="running")ctx.suspend().catch(()=>{});
++    if(!keepRunning && ctx?.state==="running")ctx.suspend().catch(()=>{});
+   }
+   window.addEventListener("pagehide",()=>{
+     owner?.removeEventListener("click",activate,true);
+     owner?.removeEventListener("pointerup",activate,true);
+-    stop();
+-    if(output && ctx)ctx.onstatechange=null;
+-    if(!output)ctx?.close().catch(()=>{});
+-    ctx=null;
++    stop();ctx?.close().catch(()=>{});ctx=null;
+   });
+   function checkIdle(){

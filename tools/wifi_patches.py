@@ -12,6 +12,9 @@ fallback stays the stock 802.11n config.
   149-161. z-tesla's auto modes move the AP to random channels at runtime with
   `hostapd_cli set channel` and never update the 80 MHz center.
 - If hostapd does not reach state=ENABLED with VHT, strip it and restart stock for this boot.
+- Count VHT starts once per boot, scoped to the build and channel. Two boots
+  without association earn one stock 802.11n boot. Any associated station
+  clears the count, even if another client still cannot join.
 - A watcher drops VHT once z-tesla changes the channel mode, country or channel
   at runtime, and re-enables the AP if that switch left it down.
 - check-hostap.sh strips VHT on its second failed restart, before its own
@@ -53,6 +56,36 @@ CHECK_HOSTAP_PATH = "etc/check-hostap.sh"
 
 STRIP_VHT = "sed -i '/^ieee80211ac=/d;/^vht_/d' /dev/hostapd.conf"
 
+# Only the optional VHT script uses this record. Ignore the old unscoped
+# zq-vht-fails file. A repeated service start must keep the same boot's choice.
+VHT_ATTEMPT = """if [ -n "$vht_center" ]; then
+	vht_record=/usr/z-loader/zq-vht-attempts
+	vht_build=$(head -n 1 /usr/z-loader/zq-build 2>/dev/null)
+	vht_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+	vht_key="$vht_build:$wifi_channel"
+	last_key= last_boot= last_count=
+	if [ -f "$vht_record" ]; then
+		read -r last_key last_boot last_count < "$vht_record"
+	fi
+	if [ -z "$vht_build" ] || [ -z "$vht_boot" ]; then
+		vht_center=
+	elif [ "$last_key $last_boot" = "$vht_key $vht_boot" ]; then
+		[ "$last_count" != 0 ] || vht_center=
+	else
+		case "$last_key $last_count" in
+			"$vht_key 1") count=2 ;;
+			"$vht_key 2") count=0; vht_center= ;;
+			*) count=1 ;;
+		esac
+		if echo "$vht_key $vht_boot $count" > "$vht_record.tmp" && mv -f "$vht_record.tmp" "$vht_record"; then
+			sync
+		else
+			vht_center=
+		fi
+	fi
+fi
+"""
+
 SOFTAP_PATCHES = [
     ("add 802.11ac 80 MHz settings on a fixed channel",
      'sed -i "s/HT40+/${ht40_mode}/g" /dev/hostapd.conf\n',
@@ -67,6 +100,7 @@ SOFTAP_PATCHES = [
      "\t\t149|153|157|161) vht_center=155 ;;\n"
      "\tesac\n"
      "fi\n"
+     f"{VHT_ATTEMPT}"
      'if [ -n "$vht_center" ]; then\n'
      "\tprintf 'ieee80211ac=1\\nvht_oper_chwidth=1\\nvht_oper_centr_freq_seg0_idx=%s\\n' $vht_center >> /dev/hostapd.conf\n"
      "fi\n", 1),
@@ -108,6 +142,7 @@ SOFTAP_PATCHES = [
      '\t\techo "802.11ac start failed, using 802.11n"\n'
      f"\t\t{STRIP_VHT}\n"
      "\t\tkillall -9 hostapd hostapd-airplay 2>/dev/null\n"
+     '\t\trm -f "$vht_record"\n'
      "\t\tvht_center=\n"
      "\t\tstart_hostapd\n"
      "\tfi\n"
@@ -124,6 +159,9 @@ SOFTAP_PATCHES = [
      "\t\t\tsleep 2\n"
      "\t\t\tst=$(hostapd_cli -i wlan0 status 2>/dev/null)\n"
      '\t\t\tcase "$st" in *state=ENABLED*) was_up=1 ;; esac\n'
+     '\t\t\tif [ -f "$vht_record" ] && hostapd_cli -i wlan0 all_sta 2>/dev/null | grep -q "^flags=.*\\[ASSOC\\]"; then\n'
+     '\t\t\t\trm -f "$vht_record" && sync\n'
+     '\t\t\tfi\n'
      "\t\t\tm=$(cat /usr/z-loader/wifi-channel-mode)\n"
      "\t\t\tc=$(cat /usr/z-loader/country)\n"
      '\t\t\tch=$(echo "$st" | grep "^channel=" | cut -d= -f2)\n'

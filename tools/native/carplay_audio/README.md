@@ -1,5 +1,352 @@
 # Buffered CarPlay audio on BOX_1189B
 
+### Replacement media on 2.9.11-oc28+ea35d14b1472
+
+An accepted media-only teardown can arrive in the same log read as setup
+and Play for the next track. The player now treats those as a new start
+even if it received audio from the prior track. Two seconds without a
+packet after observing the start triggers an audio-only retry, limited to
+one per minute. Pause, stop and incoming music cancel the pending retry.
+
+Run `python3 tools/native/multitouch/media_rejoin.py` with the pinned
+`cc7c5f9ba15b` chain. Both `media-rejoin.zip` and
+`restore-media-rejoin.zip` take effect on page reload. They preserve the
+native pair and Wi-Fi. The matching optional diagnostic build uses
+`probe.py --session --compact --installed-media-rejoin`.
+
+On BOX_1189B the two markers and five player files matched over USB.
+The paired iPhone and Mac Chrome played 24-bit 48 kHz stereo for 60 seconds
+with no reported underruns or resets. With the display audio connection
+blocked during Next, the player opened a new connection after 3.73 seconds
+and resumed rendering at about 3.86 seconds. The phone sent pause, flush
+and Play in this test. The teardown sequence was tested by replaying
+events against the installed script. In-car playback remains unverified.
+
+### Track and display recovery on 2.9.11-oc28+cc7c5f9ba15b
+
+A stereo prefix cut inside a 1024-sample unit now uses the cutoff as
+its clock origin. The next whole unit keeps its fractional delay, even
+at timestamp wrap. An explicit matching future start still wins. The
+worker signals a generation change or teardown in the control reply,
+so a repeated Play, renewed offer or unrelated range flush keeps queued
+music. Install the worker and receiver plug-in together.
+
+In the player, adapter send events cannot cancel a pending retry when
+the browser is missing music. A gap of half a block (512 samples) ends
+backlog trimming. The 18-block batch 64 ms after an overflow now retains
+all 384 ms in the worklet regression test. The old 100 ms window lost
+320 ms in this case.
+
+Build from the pinned `a7154e2cf687` archives. Both the update and
+`restore-audio-continuity.zip` require a reboot. The restore package
+returns the player and both native files to `a7154e2cf687`.
+
+```sh
+sh tools/native/carplay_audio/build_session.sh
+sh tools/native/carplay_audio/stereo_pcm.sh --audio-continuity
+python3 tools/native/multitouch/audio_continuity.py
+python3 tools/native/carplay_audio/probe.py --session --compact --installed-buffer --candidate
+# After installation and reboot
+python3 tools/native/carplay_audio/probe.py --session --compact --installed-continuity
+```
+
+BOX_1189B probes `629a5864e46c` and `983685efb212` passed before and
+after installation. They covered 50 generated track changes, cuts at
+samples 1, 313 and 1023, clock wrap, future deadlines, blocked delivery
+and control-driven queue invalidation. USB readback matched both build
+markers and five player files. The installed probe checked both native
+file hashes. Both temporary reports were removed.
+
+Live paired iPhone with muted Mac Chrome over USB, 24-bit stereo at
+48 kHz. With display audio reads paused at Next, the player opened a new
+audio socket after 3.28 s and reported rendered audio at about 3.39 s.
+Two single skips and bursts of two and three taps took about 0.45–1.89 s
+from last tap to the first changed render report. A separate 14 s read
+interruption recovered after the test client closed the stalled socket.
+The box logged a 2193 ms blocked write and 101 discarded blocks. After
+a 16 s display disconnect, the same boot rendered 60 seconds with no
+underruns or resets and 77–99 ms of sampled queue depth. These measurements
+do not establish Tesla Wi-Fi behavior or speaker latency.
+
+### Disconnect recovery on 2.9.11-oc28+a7154e2cf687
+
+The stereo receiver on `54a4e108ee2f` copies music and guidance to a
+single sender outside the CarPlay session lock. Music has three slots
+(64 ms at 48 kHz). Navigation gets priority and a separate ten slots.
+Both expire at 64 ms. Track changes invalidate queued music and session
+changes invalidate both queues. A vendor call already in progress may
+finish late. The worker cannot cancel it or deliver new audio until it
+returns. Its success counter alone cannot prove a display was listening.
+
+The player on `a7154e2cf687` limits audio already buffered in transit.
+More than 20 blocks above the adaptive target starts 100 ms of trimming
+to the newest preroll. A normal batch inside this interval can be cut. A long
+outage can skip audio during recovery.
+
+Build the two deltas from the pinned `af1fee0a96bb` archives in order.
+The native delta requires a reboot. The player delta requires a reload.
+
+```sh
+sh tools/native/carplay_audio/stereo_pcm.sh --display-delivery
+python3 tools/native/multitouch/display_delivery.py
+python3 tools/native/multitouch/display_buffer.py
+sh tools/native/carplay_audio/build_session.sh
+python3 tools/native/carplay_audio/probe.py --session --compact --installed-buffer
+```
+
+Rollback starts with `restore-display-buffer.zip` to `54a4e108ee2f`,
+then `restore-display-delivery.zip` to `af1fee0a96bb`. Each delta checks
+its exact predecessor. Probe the intermediate version with
+`--installed-delivery` in place of `--installed-buffer`.
+
+On BOX_1189B with a paired iPhone and muted Chrome over USB, two
+25-second disconnects on the native update left the audio counters
+advancing on the same boot. A fresh Chrome profile required a sound tap.
+A separate skip took about four seconds between phone pause and play.
+To exercise a slow reader, a temporary local client paused reads on the
+forwarded 7002 connection for 14 seconds, then closed that socket.
+Before the player change, the recovered queue held about 700 ms. With
+the player update one run recovered to 67 ms after a skip. A second
+run without a skip logged blocked sends of 2195 and 2367 ms, discarded
+101 and 109 blocks and recovered to 243–248 ms without reloading.
+The final build matched both installed markers and five player files.
+Probe `19d16386cd39` verified the installed native hashes, ran a blocked
+sender test and passed 50 generated stereo switches. After 31 seconds
+with the display disconnected, the live USB music test rendered 60 seconds
+of 24-bit stereo at 48 kHz with 99 ms sampled lead, zero underruns and
+zero queue resets on the same adapter boot.
+These are queue measurements. Actual speaker latency, Tesla Wi-Fi and
+the cause of the prior USB disconnect remain unverified.
+
+### Stereo clock and preload on 2.9.11-oc28+af1fee0a96bb
+
+[Apple's enhanced buffering overview](https://developer.apple.com/videos/play/wwdc2023/10150/)
+describes preloading music separately from real-time audio.
+[DiPlay's receiver](https://github.com/shihabal3amri/DiPlay/blob/main/shared/src/main/java/com/shilapi/xcertplay/airplay/BufferedAudioStream.kt)
+paces intake above 15 seconds of music. This worker uses one unit per
+poll above that threshold when the queue head matches the expected next
+sample. It keeps the existing 16-unit budget for restart and low water.
+It preserves explicit stereo start times, corrects an overdue local first
+deadline and advances the reported position when a prefix flush retains
+the new track at its cutoff. These timing choices are specific to this box.
+
+Build with `sh tools/native/carplay_audio/build_session.sh` and
+`python3 tools/native/multitouch/timed_music.py`. The worker-only update
+and `restore-timed-music.zip` (back to `39b6397ad118`) both require a reboot.
+Run `probe.py --session --compact --installed-fast --candidate` before
+install and `probe.py --session --compact --installed-timed` afterward.
+The original test used the largest possible time to drain all stereo
+units at once. The timing test now checks each deadline and the preceding
+nanosecond. Tests cc1ec1c641b0 and f4a8f4016643 passed on BOX_1189B.
+Each included 50 generated switches and 255 stereo PCM blocks at 24/48.
+After reboot, USB readback matched both build markers and five player
+files. The installed test checked the worker and plug-in hashes.
+
+Live paired iPhone, muted Mac Chrome over USB. Music resumed from the
+dashboard after reconnect. Six single skips and six bursts of two or
+three taps resumed without a persistent stall. Approximate final tap to
+first changed render count was 0.41–3.09 s for singles and 0.49–4.07 s
+for bursts, with 24–60 ms from the observed new packets to the render
+report. Sampling used a 12 ms timer and packet gaps over 120 ms. The
+phone may combine taps. In the slowest burst the adapter logged about
+four seconds between pause and play. A separate pause resumed in 193 ms.
+The last player sample showed zero underruns and resets. USB ADB then
+disconnected. A host USB reset briefly restored the build marker read
+but the final audio log could not be retrieved. Cause unknown. These
+checks do not verify Tesla Wi-Fi, actual speaker latency or native parity.
+
+### Faster stereo starts on 2.9.11-oc28+39b6397ad118
+
+Build with `python3 tools/native/multitouch/fast_music.py` against the
+pinned session-recovery chain below. The player-only update and
+`restore-fast-music.zip` (back to `d59700165574`) require a page reload.
+USB readback matched both markers and all five player files. No native
+binary changed.
+
+The browser reuses the same output's adaptive target for up to 15 seconds
+after its last report. A full preroll can start immediately unless joining
+an already scheduled source. This reduces protection against an unexpected
+change in packet spacing. A gap still increases the target. After a pause
+or flush, the player retains its log cursor and checks for a new Play
+without packets. A two-second timeout after detection can reopen just the
+audio socket once per minute. The monitor skips reads during steady music.
+An offer without a media setup gets a hint in Receivers. Only the phone
+can start that stream.
+
+Live check with the owner's paired iPhone, USB and muted Mac Chrome
+at 1920×1080. Three single Next taps and four bursts (two Next, three
+Next, three Previous, three Next) all resumed stereo 24-bit PCM at
+48 kHz. The phone can combine taps. Approximate last-tap to first new
+packet times were 0.32–1.15 seconds for singles and 2.19–4.04 seconds
+for bursts. The first changed render counter followed by 36–49 ms
+(sampled every 12 ms). A five-second pause resumed in about 190 ms.
+The timed final burst showed a 2.8-second wait for the last Play event,
+observed within one log poll of the first packet. No render failure or
+teardown appeared in the test log. Missing-packet retry was exercised
+by the deterministic tests, not triggered by these successful skips.
+Tesla Wi-Fi, speaker latency and an unresponsive phone queue remain
+unverified with this build.
+
+### Native session recovery on 2.9.11-oc28+d59700165574
+
+An empty stereo prefix flush updates the reported position to the new
+boundary. When the phone continues playing without another rate command,
+an authenticated marker followed by a block at that boundary restarts
+the clock on arrival. Pause retains the position and holds delivery until
+Play. Late commands naming a different stream cannot clear its replacement.
+The same authenticated session can repeat its buffered audio proposal.
+The receiver cannot start an upload if the phone sends no media setup.
+
+Build with `sh tools/native/carplay_audio/build_session.sh`,
+`sh tools/native/carplay_audio/stereo_pcm.sh --session-recovery` and
+`python3 tools/native/multitouch/session_recovery.py`. The paired rollback
+`restore-session-recovery.zip` targets `b859998ea655`. Both require reboot.
+Use `probe.py --session --compact --installed-player --candidate` before the
+update and `probe.py --session --compact --installed-recovery` afterward.
+Tests `89d72a4a261d` and `39b5664c325d` passed on BOX_1189B. They covered
+two skips with a 30-second clock jump, a media teardown and new IPv6
+connection in a 12-track run, stale commands, 60 stereo 24-bit PCM
+blocks, pause, wraparound and malformed input. The installed plugin and
+worker hashes matched, as did both build markers and five player files.
+
+Live test with the paired iPhone and the installed player in muted Mac
+Chrome over USB. The old paused Apple Music queue remained at 0:00 and
+sent no media setup. Selecting a song from Library started playback.
+Six bursts of 2, 3, 2, 3, 4 and 2 taps (Next except the fourth burst,
+Previous) each ended with an advancing track and fresh stereo PCM rendered
+at 24-bit, 48 kHz. The iPhone combined some taps. The fifth and sixth
+bursts were separated by a 38-second pause and a successful resume.
+The adapter recorded 18 accepted flushes and 14 play commands with no
+media retirement, teardown or render failure. Some changes still took
+several seconds. This does not establish speaker latency or Tesla playback.
+
+### Adaptive stereo player on 2.9.11-oc28+b859998ea655
+
+The existing receiver holds the iPhone's preloaded media. The web player
+adds a separate 48 kHz stereo AudioWorklet queue for packed 24-bit CP51.
+The initial 96 ms target adjusts within 64–250 ms based on recent arrival
+delays. A new deadline applies at a stream boundary or after starvation.
+Continuous playback keeps the same sample clock. Navigation stays separate.
+Other context rates, legacy packets and failed worklet loads use the
+scheduled player. Receivers shows queued milliseconds and gaps while
+the worklet is active.
+
+Build with `python3 tools/native/multitouch/music_buffer.py`. The USB
+installation matched both build markers and five web files. Reload Home
+to activate it. `build/carplay-audio/restore-music-buffer.zip` restores
+`2d6409002508`. The native audio worker and receiver are unchanged.
+
+With music already playing on the paired iPhone, run
+`node tools/cast_device/test_live_resize.mjs --music` over USB. A 60-second
+muted Mac Chrome run at 1920×1080 recorded zero worklet underruns or
+resets. The target reached 64 ms. Sampled queue depth was 120 ms.
+Neither value measures speaker latency. Tesla playback remains untested.
+
+In a separate run the sound button resumed the context. During two rapid
+skips, the browser switched to unframed 16-bit PCM with one underrun,
+then went idle. The box recorded a flush at block 41,850, wait-input at
+uptime 922 and TEARDOWN at 950. Reopening the display did not restore
+the music stream. The reason the next stream did not start is unknown.
+
+### Stereo track changes on 2.9.11-oc28+2d6409002508
+
+The stereo parser reads a 16-bit sequence at RTP offset 2. The marker
+and payload type are separate. The APAP parser retains its 24-bit counter.
+Both paths keep 24-bit stereo PCM output on this build. Following DiPlay's
+[control handling](https://github.com/wrightwells/diplay/blob/6ebb58218f90b0c0853b78013cb8431765ca77bb/shared/src/main/java/com/shilapi/xcertplay/airplay/CarPlayMediaEngine.kt#L315-L318)
+and [packet queue](https://github.com/wrightwells/diplay/blob/6ebb58218f90b0c0853b78013cb8431765ca77bb/shared/src/main/java/com/shilapi/xcertplay/airplay/BufferedAudioStream.kt#L111-L124),
+a stereo prefix flush uses `flushUntilTS` as a wrap-safe cutoff. It keeps
+the frame at the boundary and excludes earlier arrivals, even after a
+pause. A new rate-one anchor can move the cutoff back on a seek.
+
+On `697d96afc463` the iPhone completed six live changes without a media
+teardown. All six showed `rtp-flush` and `empty-record`. On the first,
+the iPhone advanced while the player received no music for about nine
+seconds. The adapter logged 971 queued units and 7,584 ms still to wait.
+The log does not separate a future clock from a media timestamp offset.
+
+On `2d6409002508` the old anchor cannot trigger seek alignment after
+a stereo prefix flush. For a fresh rate-one command, a clock over one
+second in the future uses a local 400 ms lead. A media timeline over
+one second ahead can realign only after a verified boundary marker and
+three consecutive units. This is a receiver recovery policy. An intentional
+long delay at a marked track change could be shortened.
+
+Run `sh tools/native/carplay_audio/build_session.sh` then
+`python3 tools/native/multitouch/stereo_restart.py` with the local pinned
+archives. The forward and reverse packages include only the changed
+worker, restore checks, build metadata and related startup checks.
+`restore-stereo-restart.zip` targets `697d96afc463` and needs a reboot.
+The predecessor `restore-rtp-flush.zip` returns to `01aa2a4a5530`.
+
+After USB installation and reboot, the build and five served player files
+matched. The on-device test built by `probe.py --session --compact --installed-restart`
+verified the installed plugin and worker hashes. Test `8fc7b691a04c` ran
+the installed worker on one private IPv6 stream with 12 generated tracks,
+60 nonzero stereo PCM blocks at 48 kHz, late records, sequence and timestamp
+wrap. The timing tests covered the nine-second gap on both sides of SETRATE,
+a future network clock and a valid one-second delay.
+
+In a live Apple Music session with the paired iPhone, six Next taps
+produced fresh 24-bit stereo PCM at the USB-connected Mac after 1,000,
+1,127, 343, 1,157, 493 and 294 ms. The fifth followed over two minutes
+of playback. A separate pause and resume produced fresh PCM 188 ms
+after Play. The adapter logged seven flushes with no media teardown
+or prolonged queue wait. These times measure packet arrival. Playback
+through the Tesla browser and speakers remains unverified on this build.
+
+### Superseded track-change trial on 2.9.11-oc28+01aa2a4a5530
+
+On the preceding direct-media build, one in-car session paused at block
+1,908, rejected FLUSHBUFFERED and retired on the record length check.
+Four new media setups failed the same length check before the first unit.
+The old `size` event reports queue depth. It cannot establish the rejected
+length or which flush field failed.
+
+This trial checked header-only records through the ordinary authenticated
+reader before consuming them as markers. Its wide stereo sequence test
+incorrectly included the RTP payload type in both parser and expectation.
+The later `697d96afc463` build corrected both and replaced `wide-flush` with `rtp-flush`.
+Look for `empty-record`, `wide-flush`, `rtp-length` and `apap-length` in
+the audio log. A length of 16,385 denotes any oversize record. No payloads
+are logged. The existing 24-bit stereo PCM output and browser are unchanged.
+
+Build the worker with `sh tools/native/carplay_audio/build_session.sh`,
+then the plugin with `sh tools/native/carplay_audio/stereo_pcm.sh --track-switch`.
+Use `python3 tools/native/multitouch/track_switch.py` with the local pinned
+archives. The reverse package `restore-track-switch.zip` targets
+`2.9.11-oc28+e2daccd2489d`. Both native installs need a reboot.
+
+Before installation, the temporary `probe.py --session --compact --installed-direct`
+test 57c3eef7ebf4 passed on BOX_1189B. Twelve generated stereo transitions
+on one control session covered empty authenticated records, wide sequence
+flushes, nonzero 24-bit PCM after resume and invalid tag rejection. The
+separate bridge test passed ten AAC pause and replacement cycles. Generated
+traffic does not establish which boundary the iPhone sent or audible playback.
+
+### Direct media trial
+
+On `2.9.11-oc28+224c9bbe38e4`, two in-car music starts logged stereo
+decode followed by `waiting-display` with zero blocks. Guidance used the
+same native sender without a socket check. The `--direct-media` build
+keeps the setup probe for diagnostics and sends each fresh Type 103
+block regardless of the socket snapshot. A failed block expires.
+`media-send-error` marks the first failure and `media-send-resumed`
+counts discarded blocks. `media-accepted` records first callback success.
+Check the browser's first packet and audible output separately.
+
+Build with `sh tools/native/carplay_audio/stereo_pcm.sh --direct-media`
+and `python3 tools/native/multitouch/direct_media.py` using the pinned
+local archives. The update and `restore-direct-media.zip` passed package
+checks. The rollback targets `2.9.11-oc28+224c9bbe38e4`.
+
+After USB installation and reboot on BOX_1189B, the build ID and audio
+log matched `2.9.11-oc28+e2daccd2489d`. Five served player files matched
+the previous package. With `display-at-setup 0`, the native sender accepted
+24-bit stereo blocks 1 and 513 at 20 and 31 seconds of uptime. Browser
+delivery, audible playback, pause, seek and guidance still need in-car
+verification.
+
 ### Guidance and seek recovery on 2.9.11-oc28+d9c1627e3f3e
 
 The original display binary (`5191a44d1677`) imports
@@ -33,14 +380,16 @@ with no buffered music playing. Home and bundle `b00f689b130e` matched on
 Wi-Fi. The events identify an alternate audio packet, not the originating
 app or a speaker measurement. Audible directions still need confirmation.
 
-Build the active update from the pinned handoff archive with
-`python3 -I tools/native/carplay_audio/priming.py --guidance` after
-`receiver.sh`. Its reverse is `build/carplay-audio/restore-guidance103.zip`
+Build the historical update from the pinned handoff archive with
+`python3 -I tools/native/carplay_audio/priming.py --guidance`. Keep the
+archived `cp103-worker` (317eb909) and `libownice103.so` (380bcc3d) in
+`build/carplay-audio/guidance/`, separate from the current receiver build.
+Its reverse is `build/carplay-audio/restore-guidance103.zip`
 for `a256d3af0db8`. Reboot after either native change and reload Home.
 The historical builders use checked reader deltas in `history/` and refuse
 to replace a different existing package. Run
 `python3 -I tools/native/carplay_audio/test_history.py` to reproduce
-AAC through handoff in an empty temporary output tree. It requires the
+AAC through guidance in an empty temporary output tree. It requires the
 archived native inputs, original installer, resume and recorder packages.
 
 ### Double-skip recovery on 2.9.11-oc28+a57f2b0ce912
@@ -607,7 +956,10 @@ The installer targets the specific stock rollback state and Home revision.
 Do not run it over a previously activated native package.
 Fresh binaries and the matching install and rollback packages are under
 `build/carplay-audio/current/`. The plugin launches the worker installed at
-`/usr/z-loader/lib/ownice-cp103-s24`. The earlier top-level
+`/usr/z-loader/lib/ownice-cp103-s24`. The installer verifies the pair
+produced by `receiver.sh` (5812f85c plugin and 9a737fa9 worker) in a
+private directory on the target filesystem before publishing either file.
+The earlier top-level
 `install-103.zip` remains a pinned input for historical delta builds.
 The native-only installer preserves the existing browser. Use the paired
 player with CP51 v3 and CPNA support for AAC and spoken directions.
